@@ -18,6 +18,36 @@ streamers:
 
 direct_clip_urls: []
 
+gaming_filter:
+  enabled: true
+  keywords:
+    - gta 6
+    - gta vi
+    - grand theft auto 6
+    - grand theft auto vi
+    - gta 5
+    - gta v
+    - grand theft auto 5
+    - gta 4
+    - minecraft
+    - red dead
+    - rdr2
+    - valorant
+    - fortnite
+    - call of duty
+    - warzone
+    - apex
+    - league of legends
+    - lol
+    - counter-strike
+    - cs2
+    - elden ring
+    - roblox
+    - gameplay
+    - speedrun
+    - clutch
+    - boss fight
+
 discovery:
   clip_range: "last_day"
   clips_checked_per_streamer: 10
@@ -26,7 +56,6 @@ discovery:
   max_clip_seconds: 180
 
 download:
-  # Prefer H.264/AVC + AAC when available, then transcode to H.264 + AAC MP4 so there is no HEVC issue
   format: "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b"
   video_codec: "libx264"
   video_crf: 21
@@ -37,3 +66,9 @@ detector:
   gemini_model: "gemini-2.5-flash"
   gemini_min_confidence: 6.5
   sample_frames: 5
+
+subtitles:
+  enabled: true
+  whisper_model: "base"
+  device: "cpu"
+  compute_type: "int8"
