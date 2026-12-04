@@ -1,3 +1,4 @@
+# Twitch streamer login names (lowercase)
 streamers:
   - kai_cenat
   - xqc
@@ -7,6 +8,19 @@ streamers:
   - tarik
   - caedrel
   - summit1g
+  - mythpat
+  - beastboyshub
+  - technogamerz
+  - totalgaming
+  - markiplier
+  - ninja
+  - ludwig
+  - clix
+
+# Optional: paste specific Twitch clip URLs you want checked/downloaded directly
+direct_clip_urls: []
+  # - "https://clips.twitch.tv/ExampleClipSlug1"
+  # - "https://www.twitch.tv/streamername/clip/ExampleClipSlug2"
 
 discovery:
   # Twitch clips filter range: last_day, last_week, last_month, all_time
