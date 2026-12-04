@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 
 class ClipVerdict(BaseModel):
+    is_gaming: bool
     confidence: float = Field(ge=0.0, le=10.0)
     category: str
     hook_strength: float = Field(ge=0.0, le=10.0)
@@ -63,6 +64,7 @@ def evaluate_clip_with_gemini(
     model_name: str = "gemini-2.5-flash",
     min_confidence: float = 6.5,
     sample_frames: int = 5,
+    gaming_only: bool = True,
 ) -> tuple[bool, float, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -72,14 +74,23 @@ def evaluate_clip_with_gemini(
     if not frames:
         return False, 0.0, "unreadable_frames"
 
+    gaming_rule = (
+        "STRICT GAMING RULE: Set is_gaming=true ONLY if the frames clearly show video game gameplay "
+        "(such as GTA 6, GTA 5, Minecraft, Red Dead, shooters, RPGs, esports, etc.). "
+        "If it is Just Chatting, IRL, webcam-only talking, music, sports, or non-gaming content, "
+        "set is_gaming=false and keep=false.\n"
+        if gaming_only
+        else ""
+    )
+
     prompt = (
-        f"You are a strict short-form & highlight clip curator.\n"
+        f"You are a strict gaming highlight clip curator.\n"
+        f"{gaming_rule}"
         f"Streamer: {broadcaster} | Stream/Clip Title: '{title}' | Views: {view_count} | Duration: {duration_seconds:.1f}s\n"
         f"Examine these {len(frames)} sequential frames across the clip.\n"
-        f"Score confidence (0.0-10.0) and hook_strength (0.0-10.0) based on clear action, "
-        f"clutches, fails, rage, crazy reactions, police chases, or genuinely funny/high-energy moments.\n"
-        f"Penalize static/AFK screens, lobby/menu waiting, slow walking, sponsor reads, or low-energy chat.\n"
-        f"Set keep=true only if confidence >= {min_confidence} and hook_strength >= 5.5."
+        f"Score confidence (0.0-10.0) and hook_strength (0.0-10.0) based on exciting gameplay action, "
+        f"clutches, fails, rage, police chases, or funny moments.\n"
+        f"Set keep=true only if is_gaming=true (when gaming_only is active), confidence >= {min_confidence}, and hook_strength >= 5.5."
     )
 
     contents: list = [prompt] + [
@@ -102,15 +113,18 @@ def evaluate_clip_with_gemini(
         if isinstance(verdict, ClipVerdict):
             score = float(verdict.confidence)
             hook = float(verdict.hook_strength)
+            gaming_ok = (not gaming_only) or bool(verdict.is_gaming)
             keep = (
-                bool(verdict.keep)
+                gaming_ok
+                and bool(verdict.keep)
                 and score >= float(min_confidence)
                 and hook >= 5.5
             )
-            reason = f"{verdict.category} (hook={hook:.1f}): {verdict.reason}".strip(": ")
+            reason = (
+                f"gaming={verdict.is_gaming} | {verdict.category} (hook={hook:.1f}): {verdict.reason}"
+            ).strip(": ")
             return keep, score, reason
 
-        return True, float(min_confidence), "gemini_fallback_pass"
+        return False, 0.0, "gemini_unstructured_reject"
     except Exception as exc:
-        # Skip troubleshooting and move on immediately
         return True, float(min_confidence), f"gemini_skip_error ({type(exc).__name__})"
