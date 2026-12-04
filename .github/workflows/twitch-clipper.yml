@@ -52,6 +52,7 @@ jobs:
           name: twitch-clips-${{ github.run_number }}
           path: |
             data/clips/*.mp4
+            data/clips/*.srt
             data/clips/clips_metadata.json
           if-no-files-found: warn
           retention-days: 14
