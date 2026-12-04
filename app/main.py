@@ -11,6 +11,7 @@ from app.clip_finder import (
 )
 from app.gemini_editor import evaluate_clip_with_gemini
 from app.state import StateDB
+from app.subtitles import generate_srt_for_clip
 
 CLIPS_DIR = "data/clips"
 DB_PATH = "data/state.sqlite3"
@@ -20,6 +21,13 @@ METADATA_PATH = os.path.join(CLIPS_DIR, "clips_metadata.json")
 def sanitize(text: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (text or "").strip()).strip("_")
     return cleaned[:50] if cleaned else "clip"
+
+
+def has_gaming_keyword(title: str, broadcaster: str, keywords: list[str]) -> bool:
+    if not keywords:
+        return True
+    haystack = f"{title} {broadcaster}".lower()
+    return any(kw.strip().lower() in haystack for kw in keywords if kw and kw.strip())
 
 
 def get_media_info(filepath: str) -> tuple[bool, float]:
@@ -89,7 +97,6 @@ def download_and_normalize_mp4(
         if dl_res.returncode != 0 or not os.path.exists(raw_path):
             return False, 0.0
 
-        # Normalize to H.264 + AAC MP4 and cap length at max_seconds (180s = 3 mins)
         ff_cmd = [
             "ffmpeg",
             "-y",
@@ -161,9 +168,14 @@ def main() -> None:
         if u and str(u).strip()
     ]
 
+    game_cfg = cfg.get("gaming_filter", {})
+    gaming_only = bool(game_cfg.get("enabled", True))
+    gaming_keywords = [str(k) for k in (game_cfg.get("keywords") or [])]
+
     disc = cfg.get("discovery", {})
     dl_cfg = cfg.get("download", {})
     det_cfg = cfg.get("detector", {})
+    sub_cfg = cfg.get("subtitles", {})
 
     clip_range = str(disc.get("clip_range", "last_day"))
     clips_per_streamer = int(disc.get("clips_checked_per_streamer", 10))
@@ -226,6 +238,11 @@ def main() -> None:
         min_confidence = float(det_cfg.get("gemini_min_confidence", 6.5))
         sample_frames = int(det_cfg.get("sample_frames", 5))
 
+        srt_enabled = bool(sub_cfg.get("enabled", True))
+        whisper_model = str(sub_cfg.get("whisper_model", "base"))
+        whisper_device = str(sub_cfg.get("device", "cpu"))
+        whisper_compute = str(sub_cfg.get("compute_type", "int8"))
+
         for clip in candidates:
             if approved_count >= max_approved:
                 break
@@ -241,10 +258,21 @@ def main() -> None:
             if not url:
                 continue
 
-            filename = (
-                f"{sanitize(b_name)}_{views}views_{sanitize(stream_name)}_{sanitize(clip_id[:8])}.mp4"
+            # Quick title/channel pre-check when gaming_only is active (allows direct URLs through to Gemini vision)
+            if gaming_only and b_name != "direct_url":
+                if not has_gaming_keyword(stream_name, b_name, gaming_keywords):
+                    # Still let Gemini inspect top-viewed clips in case title doesn't name the game
+                    if views < 2500:
+                        db.mark_clip(clip_id, b_name, stream_name, views, "skipped_non_gaming_title")
+                        continue
+
+            base_name = (
+                f"{sanitize(b_name)}_{views}views_{sanitize(stream_name)}_{sanitize(clip_id[:8])}"
             )
+            filename = f"{base_name}.mp4"
             out_path = os.path.join(CLIPS_DIR, filename)
+            srt_filename = f"{base_name}.srt"
+            srt_path = os.path.join(CLIPS_DIR, srt_filename)
 
             try:
                 ok, duration = download_and_normalize_mp4(
@@ -259,7 +287,6 @@ def main() -> None:
                     if os.path.exists(out_path):
                         os.remove(out_path)
                     db.mark_clip(clip_id, b_name, stream_name, views, "skipped_download")
-                    print(f"  [!] Skipped [{b_name}] {stream_name}: download/encode error")
                     continue
 
                 if gemini_enabled:
@@ -272,11 +299,24 @@ def main() -> None:
                         model_name=gemini_model,
                         min_confidence=min_confidence,
                         sample_frames=sample_frames,
+                        gaming_only=gaming_only,
                     )
                 else:
                     keep, score, reason = True, 10.0, "gemini_disabled"
 
                 if keep:
+                    created_srt = None
+                    if srt_enabled:
+                        srt_ok = generate_srt_for_clip(
+                            video_path=out_path,
+                            srt_path=srt_path,
+                            model_size=whisper_model,
+                            device=whisper_device,
+                            compute_type=whisper_compute,
+                        )
+                        if srt_ok:
+                            created_srt = srt_filename
+
                     selected_at = datetime.now(timezone.utc).isoformat()
                     approved_count += 1
                     db.mark_clip(clip_id, b_name, stream_name, views, "approved", score)
@@ -284,6 +324,7 @@ def main() -> None:
                         {
                             "clip_id": clip_id,
                             "clip_file": filename,
+                            "subtitle_file": created_srt,
                             "streamer_name": b_name,
                             "stream_name": stream_name,
                             "selection_timestamp": selected_at,
@@ -297,7 +338,9 @@ def main() -> None:
                             "reason": reason,
                         }
                     )
-                    print(f"  [+] APPROVED ({duration:.1f}s, score={score:.1f}): {filename}")
+                    print(
+                        f"  [+] APPROVED ({duration:.1f}s, score={score:.1f}, srt={created_srt or 'none'}): {filename}"
+                    )
                 else:
                     if os.path.exists(out_path):
                         os.remove(out_path)
@@ -305,17 +348,18 @@ def main() -> None:
                     print(f"  [-] REJECTED (score={score:.1f}): {reason}")
 
             except Exception as exc:
-                if os.path.exists(out_path):
-                    try:
-                        os.remove(out_path)
-                    except Exception:
-                        pass
+                for p in (out_path, srt_path):
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
                 db.mark_clip(clip_id, b_name, stream_name, views, "skipped_error")
                 print(f"  [!] Skipping clip {clip_id}: {type(exc).__name__}")
                 continue
 
         write_metadata_json(approved_metadata)
-        print(f"Done. Approved {approved_count} MP4 clips + clips_metadata.json.")
+        print(f"Done. Approved {approved_count} gaming MP4 clips + SRTs + clips_metadata.json.")
     finally:
         db.close()
 
