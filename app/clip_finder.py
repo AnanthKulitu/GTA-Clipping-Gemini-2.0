@@ -1,3 +1,4 @@
+import re
 from typing import Any
 from yt_dlp import YoutubeDL
 
@@ -12,6 +13,14 @@ def _build_clips_url(streamer: str, clip_range: str = "last_day") -> str:
     }
     param_range = range_map.get(clip_range, "24h")
     return f"https://www.twitch.tv/{slug}/clips?filter=clips&range={param_range}"
+
+
+def _extract_clip_id_from_url(url: str) -> str:
+    match = re.search(r"(?:clips\.twitch\.tv/|/clip/)([A-Za-z0-9_-]+)", url)
+    if match:
+        return match.group(1)
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", url.strip()).strip("_")
+    return cleaned[-32:] if cleaned else "direct_clip"
 
 
 def fetch_streamer_clips_no_key(
@@ -69,3 +78,22 @@ def fetch_streamer_clips_no_key(
             )
 
     return results
+
+
+def build_direct_clip_candidates(clip_urls: list[str]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for raw_url in clip_urls or []:
+        url = str(raw_url or "").strip()
+        if not url:
+            continue
+        clip_id = _extract_clip_id_from_url(url)
+        candidates.append(
+            {
+                "id": clip_id,
+                "broadcaster_name": "direct_url",
+                "title": f"direct_{clip_id}",
+                "view_count": 999999,
+                "url": url,
+            }
+        )
+    return candidates
