@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+import json
 import os
 import re
 import subprocess
@@ -12,6 +14,7 @@ from app.state import StateDB
 
 CLIPS_DIR = "data/clips"
 DB_PATH = "data/state.sqlite3"
+METADATA_PATH = os.path.join(CLIPS_DIR, "clips_metadata.json")
 
 
 def sanitize(text: str) -> str:
@@ -19,63 +22,133 @@ def sanitize(text: str) -> str:
     return cleaned[:50] if cleaned else "clip"
 
 
-def has_audio_stream(filepath: str) -> bool:
+def get_media_info(filepath: str) -> tuple[bool, float]:
     if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
-        return False
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-select_streams",
-        "a:0",
-        "-show_entries",
-        "stream=codec_type",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        filepath,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    return "audio" in (res.stdout or "").lower()
+        return False, 0.0
+    try:
+        a_cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            filepath,
+        ]
+        a_res = subprocess.run(a_cmd, capture_output=True, text=True, timeout=20, check=False)
+        if "audio" not in (a_res.stdout or "").lower():
+            return False, 0.0
+
+        d_cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            filepath,
+        ]
+        d_res = subprocess.run(d_cmd, capture_output=True, text=True, timeout=20, check=False)
+        duration = float((d_res.stdout or "0").strip() or "0")
+        return True, max(0.0, duration)
+    except Exception:
+        return False, 0.0
 
 
-def download_high_quality_clip(
-    clip_url: str, output_path: str, fmt: str, audio_bitrate: str
-) -> bool:
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "-f",
-        fmt,
-        "--merge-output-format",
-        "mp4",
-        "--postprocessor-args",
-        f"Merger:-c:v copy -c:a aac -b:a {audio_bitrate}",
-        "-o",
-        output_path,
-        clip_url,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0 or not os.path.exists(output_path):
-        err_tail = (res.stderr or res.stdout or "").strip()[-250:]
-        print(f"  [!] Download failed for {clip_url}: {err_tail}")
-        if os.path.exists(output_path):
-            os.remove(output_path)
-        return False
+def download_and_normalize_mp4(
+    clip_url: str,
+    final_mp4_path: str,
+    fmt: str,
+    video_crf: int,
+    audio_bitrate: str,
+    max_seconds: int,
+) -> tuple[bool, float]:
+    raw_path = f"{final_mp4_path}.raw.mp4"
+    try:
+        dl_cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout",
+            "20",
+            "-f",
+            fmt,
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            raw_path,
+            clip_url,
+        ]
+        dl_res = subprocess.run(
+            dl_cmd, capture_output=True, text=True, timeout=120, check=False
+        )
+        if dl_res.returncode != 0 or not os.path.exists(raw_path):
+            return False, 0.0
 
-    if not has_audio_stream(output_path):
-        print(f"  [!] Rejected (no valid audio stream): {output_path}")
-        os.remove(output_path)
-        return False
+        # Normalize to H.264 + AAC MP4 and cap length at max_seconds (180s = 3 mins)
+        ff_cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            raw_path,
+            "-t",
+            str(max(1, int(max_seconds))),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            str(int(video_crf)),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            audio_bitrate,
+            "-movflags",
+            "+faststart",
+            final_mp4_path,
+        ]
+        ff_res = subprocess.run(
+            ff_cmd, capture_output=True, text=True, timeout=180, check=False
+        )
+        if ff_res.returncode != 0:
+            return False, 0.0
 
-    return True
+        has_audio, duration = get_media_info(final_mp4_path)
+        if not has_audio or duration <= 0:
+            return False, 0.0
+
+        return True, duration
+    except Exception:
+        return False, 0.0
+    finally:
+        if os.path.exists(raw_path):
+            try:
+                os.remove(raw_path)
+            except Exception:
+                pass
+
+
+def write_metadata_json(records: list[dict]) -> None:
+    os.makedirs(CLIPS_DIR, exist_ok=True)
+    with open(METADATA_PATH, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2, ensure_ascii=False)
 
 
 def main() -> None:
     os.makedirs(CLIPS_DIR, exist_ok=True)
 
-    with open("config.yaml", "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
+    try:
+        with open("config.yaml", "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception as exc:
+        print(f"[!] Failed reading config.yaml ({exc}), using defaults.")
+        cfg = {}
 
     streamers = [
         str(s).strip()
@@ -93,22 +166,28 @@ def main() -> None:
     det_cfg = cfg.get("detector", {})
 
     clip_range = str(disc.get("clip_range", "last_day"))
-    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 8))
+    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 10))
     min_clip_views = int(disc.get("min_clip_views", 500))
     max_approved = int(disc.get("max_approved_clips_per_run", 15))
+    max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 180))))
 
     db = StateDB(DB_PATH)
+    approved_metadata: list[dict] = []
+
     try:
         candidates: list[dict] = []
         seen_ids: set[str] = set()
 
         for item in build_direct_clip_candidates(direct_urls):
-            cid = str(item["id"])
-            if cid and cid not in seen_ids and not db.is_clip_processed(cid):
-                seen_ids.add(cid)
-                candidates.append(item)
+            try:
+                cid = str(item.get("id", ""))
+                if cid and cid not in seen_ids and not db.is_clip_processed(cid):
+                    seen_ids.add(cid)
+                    candidates.append(item)
+            except Exception:
+                continue
 
-        print(f"Scanning {len(streamers)} Twitch streamers without API keys...")
+        print(f"Scanning {len(streamers)} streamers...")
         for streamer in streamers:
             try:
                 clips = fetch_streamer_clips_no_key(
@@ -126,72 +205,117 @@ def main() -> None:
                     seen_ids.add(clip_id)
                     candidates.append(clip)
             except Exception as exc:
-                print(f"  [!] Error fetching clips for {streamer}: {exc}")
+                print(f"  [!] Skipping streamer {streamer}: {type(exc).__name__}")
+                continue
 
         candidates.sort(key=lambda item: int(item.get("view_count", 0)), reverse=True)
         print(f"Found {len(candidates)} new candidate clips.")
 
         approved_count = 0
-        fmt = str(dl_cfg.get("format", "bestvideo+bestaudio/best"))
+        fmt = str(
+            dl_cfg.get(
+                "format",
+                "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b",
+            )
+        )
+        video_crf = int(dl_cfg.get("video_crf", 21))
         audio_bitrate = str(dl_cfg.get("audio_bitrate", "192k"))
 
         gemini_enabled = bool(det_cfg.get("gemini_enabled", True))
         gemini_model = str(det_cfg.get("gemini_model", "gemini-2.5-flash"))
         min_confidence = float(det_cfg.get("gemini_min_confidence", 6.5))
-        sample_frames = int(det_cfg.get("sample_frames", 3))
+        sample_frames = int(det_cfg.get("sample_frames", 5))
 
         for clip in candidates:
             if approved_count >= max_approved:
                 break
 
-            clip_id = str(clip["id"])
+            clip_id = str(clip.get("id") or "")
+            if not clip_id:
+                continue
+
             b_name = str(clip.get("broadcaster_name") or "streamer")
-            title = str(clip.get("title") or "untitled")
+            stream_name = str(clip.get("title") or "untitled")
             views = int(clip.get("view_count", 0))
             url = str(clip.get("url") or "")
             if not url:
                 continue
 
             filename = (
-                f"{sanitize(b_name)}_{views}views_{sanitize(title)}_{sanitize(clip_id[:8])}.mp4"
+                f"{sanitize(b_name)}_{views}views_{sanitize(stream_name)}_{sanitize(clip_id[:8])}.mp4"
             )
             out_path = os.path.join(CLIPS_DIR, filename)
 
-            print(f"Processing [{b_name}] ({views} views): {title}")
-            downloaded = download_high_quality_clip(
-                clip_url=url,
-                output_path=out_path,
-                fmt=fmt,
-                audio_bitrate=audio_bitrate,
-            )
-            if not downloaded:
-                db.mark_clip(clip_id, b_name, title, views, "download_failed")
+            try:
+                ok, duration = download_and_normalize_mp4(
+                    clip_url=url,
+                    final_mp4_path=out_path,
+                    fmt=fmt,
+                    video_crf=video_crf,
+                    audio_bitrate=audio_bitrate,
+                    max_seconds=max_clip_seconds,
+                )
+                if not ok:
+                    if os.path.exists(out_path):
+                        os.remove(out_path)
+                    db.mark_clip(clip_id, b_name, stream_name, views, "skipped_download")
+                    print(f"  [!] Skipped [{b_name}] {stream_name}: download/encode error")
+                    continue
+
+                if gemini_enabled:
+                    keep, score, reason = evaluate_clip_with_gemini(
+                        video_path=out_path,
+                        title=stream_name,
+                        broadcaster=b_name,
+                        view_count=views,
+                        duration_seconds=duration,
+                        model_name=gemini_model,
+                        min_confidence=min_confidence,
+                        sample_frames=sample_frames,
+                    )
+                else:
+                    keep, score, reason = True, 10.0, "gemini_disabled"
+
+                if keep:
+                    selected_at = datetime.now(timezone.utc).isoformat()
+                    approved_count += 1
+                    db.mark_clip(clip_id, b_name, stream_name, views, "approved", score)
+                    approved_metadata.append(
+                        {
+                            "clip_id": clip_id,
+                            "clip_file": filename,
+                            "streamer_name": b_name,
+                            "stream_name": stream_name,
+                            "selection_timestamp": selected_at,
+                            "clip_window_seconds": {
+                                "start": 0.0,
+                                "end": round(duration, 2),
+                                "duration": round(duration, 2),
+                            },
+                            "view_count": views,
+                            "gemini_score": round(score, 2),
+                            "reason": reason,
+                        }
+                    )
+                    print(f"  [+] APPROVED ({duration:.1f}s, score={score:.1f}): {filename}")
+                else:
+                    if os.path.exists(out_path):
+                        os.remove(out_path)
+                    db.mark_clip(clip_id, b_name, stream_name, views, "rejected", score)
+                    print(f"  [-] REJECTED (score={score:.1f}): {reason}")
+
+            except Exception as exc:
+                if os.path.exists(out_path):
+                    try:
+                        os.remove(out_path)
+                    except Exception:
+                        pass
+                db.mark_clip(clip_id, b_name, stream_name, views, "skipped_error")
+                print(f"  [!] Skipping clip {clip_id}: {type(exc).__name__}")
                 continue
 
-            if gemini_enabled:
-                keep, score, reason = evaluate_clip_with_gemini(
-                    video_path=out_path,
-                    title=title,
-                    broadcaster=b_name,
-                    view_count=views,
-                    model_name=gemini_model,
-                    min_confidence=min_confidence,
-                    sample_frames=sample_frames,
-                )
-            else:
-                keep, score, reason = True, 10.0, "gemini_disabled"
-
-            if keep:
-                approved_count += 1
-                db.mark_clip(clip_id, b_name, title, views, "approved", score)
-                print(f"  [+] APPROVED (score={score:.1f}): {reason}")
-            else:
-                if os.path.exists(out_path):
-                    os.remove(out_path)
-                db.mark_clip(clip_id, b_name, title, views, "rejected", score)
-                print(f"  [-] REJECTED (score={score:.1f}): {reason}")
-
-        print(f"Finished run. Approved clips ready for ZIP artifact: {approved_count}")
+        write_metadata_json(approved_metadata)
+        print(f"Done. Approved {approved_count} MP4 clips + clips_metadata.json.")
     finally:
         db.close()
 
