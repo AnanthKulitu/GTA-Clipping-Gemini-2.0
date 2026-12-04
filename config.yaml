@@ -1,4 +1,3 @@
-# Twitch streamer login names (lowercase)
 streamers:
   - kai_cenat
   - xqc
@@ -17,24 +16,24 @@ streamers:
   - ludwig
   - clix
 
-# Optional: paste specific Twitch clip URLs you want checked/downloaded directly
 direct_clip_urls: []
-  # - "https://clips.twitch.tv/ExampleClipSlug1"
-  # - "https://www.twitch.tv/streamername/clip/ExampleClipSlug2"
 
 discovery:
-  # Twitch clips filter range: last_day, last_week, last_month, all_time
   clip_range: "last_day"
-  clips_checked_per_streamer: 8
+  clips_checked_per_streamer: 10
   min_clip_views: 500
   max_approved_clips_per_run: 15
+  max_clip_seconds: 180
 
 download:
-  format: "bestvideo+bestaudio/best"
+  # Prefer H.264/AVC + AAC when available, then transcode to H.264 + AAC MP4 so there is no HEVC issue
+  format: "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b"
+  video_codec: "libx264"
+  video_crf: 21
   audio_bitrate: "192k"
 
 detector:
   gemini_enabled: true
   gemini_model: "gemini-2.5-flash"
   gemini_min_confidence: 6.5
-  sample_frames: 3
+  sample_frames: 5
