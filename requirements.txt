@@ -3,3 +3,4 @@ yt-dlp[default]>=2026.10.0
 opencv-python-headless>=4.10.0.84
 google-genai>=1.30.0
 pydantic>=2.9.0
+faster-whisper>=1.2.0
