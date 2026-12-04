@@ -3,7 +3,10 @@ import re
 import subprocess
 import yaml
 
-from app.clip_finder import fetch_streamer_clips_no_key
+from app.clip_finder import (
+    build_direct_clip_candidates,
+    fetch_streamer_clips_no_key,
+)
 from app.gemini_editor import evaluate_clip_with_gemini
 from app.state import StateDB
 
@@ -79,6 +82,11 @@ def main() -> None:
         for s in (cfg.get("streamers") or [])
         if s and str(s).strip()
     ]
+    direct_urls = [
+        str(u).strip()
+        for u in (cfg.get("direct_clip_urls") or [])
+        if u and str(u).strip()
+    ]
 
     disc = cfg.get("discovery", {})
     dl_cfg = cfg.get("download", {})
@@ -92,8 +100,15 @@ def main() -> None:
     db = StateDB(DB_PATH)
     try:
         candidates: list[dict] = []
-        print(f"Scanning {len(streamers)} Twitch streamers without API keys...")
+        seen_ids: set[str] = set()
 
+        for item in build_direct_clip_candidates(direct_urls):
+            cid = str(item["id"])
+            if cid and cid not in seen_ids and not db.is_clip_processed(cid):
+                seen_ids.add(cid)
+                candidates.append(item)
+
+        print(f"Scanning {len(streamers)} Twitch streamers without API keys...")
         for streamer in streamers:
             try:
                 clips = fetch_streamer_clips_no_key(
@@ -103,12 +118,12 @@ def main() -> None:
                 )
                 for clip in clips:
                     clip_id = str(clip.get("id", ""))
-                    if not clip_id or db.is_clip_processed(clip_id):
+                    if not clip_id or clip_id in seen_ids or db.is_clip_processed(clip_id):
                         continue
                     views = int(clip.get("view_count", 0))
-                    # Note: some yt-dlp flat clip entries omit view_count (0); keep if > 0 or >= min
                     if views > 0 and views < min_clip_views:
                         continue
+                    seen_ids.add(clip_id)
                     candidates.append(clip)
             except Exception as exc:
                 print(f"  [!] Error fetching clips for {streamer}: {exc}")
