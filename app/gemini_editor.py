@@ -8,11 +8,12 @@ from pydantic import BaseModel, Field
 class ClipVerdict(BaseModel):
     confidence: float = Field(ge=0.0, le=10.0)
     category: str
+    hook_strength: float = Field(ge=0.0, le=10.0)
     keep: bool
     reason: str
 
 
-def extract_sample_frames(video_path: str, num_frames: int = 3) -> list[bytes]:
+def extract_sample_frames(video_path: str, num_frames: int = 5) -> list[bytes]:
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return []
@@ -22,7 +23,7 @@ def extract_sample_frames(video_path: str, num_frames: int = 3) -> list[bytes]:
         if total_frames <= 0:
             return []
 
-        count = max(1, int(num_frames))
+        count = max(1, min(int(num_frames), 8))
         frames_bytes: list[bytes] = []
 
         for i in range(count):
@@ -36,17 +37,19 @@ def extract_sample_frames(video_path: str, num_frames: int = 3) -> list[bytes]:
                 continue
 
             height, width = frame.shape[:2]
-            if width > 720 and height > 0:
-                new_height = max(1, int(height * 720 / width))
-                frame = cv2.resize(frame, (720, new_height))
+            if width > 854 and height > 0:
+                new_height = max(1, int(height * 854 / width))
+                frame = cv2.resize(frame, (854, new_height))
 
             ok_jpg, encoded = cv2.imencode(
-                ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+                ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
             )
             if ok_jpg:
                 frames_bytes.append(encoded.tobytes())
 
         return frames_bytes
+    except Exception:
+        return []
     finally:
         cap.release()
 
@@ -56,26 +59,27 @@ def evaluate_clip_with_gemini(
     title: str,
     broadcaster: str,
     view_count: int,
+    duration_seconds: float,
     model_name: str = "gemini-2.5-flash",
     min_confidence: float = 6.5,
-    sample_frames: int = 3,
+    sample_frames: int = 5,
 ) -> tuple[bool, float, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return True, 7.0, "gemini_api_key_missing_view_velocity_pass"
+        return True, 7.0, "gemini_key_missing_pass"
 
     frames = extract_sample_frames(video_path, num_frames=sample_frames)
     if not frames:
-        return False, 0.0, "unreadable_video_frames"
+        return False, 0.0, "unreadable_frames"
 
     prompt = (
-        f"You are a viral gaming and livestream clip editor.\n"
-        f"Streamer: {broadcaster} | Clip Title: '{title}' | Views: {view_count}\n"
-        f"Inspect these {len(frames)} sequential frames from the Twitch clip. "
-        f"Score from 0.0 to 10.0 how exciting, funny, dramatic, or viral-worthy this moment is "
-        f"(clutches, fails, rage, crazy reactions, hilarious moments = high score; "
-        f"AFK screens, menus, sponsor reads, boring walking/talking = low score). "
-        f"Set keep=true only if confidence >= {min_confidence}."
+        f"You are a strict short-form & highlight clip curator.\n"
+        f"Streamer: {broadcaster} | Stream/Clip Title: '{title}' | Views: {view_count} | Duration: {duration_seconds:.1f}s\n"
+        f"Examine these {len(frames)} sequential frames across the clip.\n"
+        f"Score confidence (0.0-10.0) and hook_strength (0.0-10.0) based on clear action, "
+        f"clutches, fails, rage, crazy reactions, police chases, or genuinely funny/high-energy moments.\n"
+        f"Penalize static/AFK screens, lobby/menu waiting, slow walking, sponsor reads, or low-energy chat.\n"
+        f"Set keep=true only if confidence >= {min_confidence} and hook_strength >= 5.5."
     )
 
     contents: list = [prompt] + [
@@ -91,16 +95,22 @@ def evaluate_clip_with_gemini(
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=ClipVerdict,
-                temperature=0.2,
+                temperature=0.15,
             ),
         )
         verdict = response.parsed
         if isinstance(verdict, ClipVerdict):
             score = float(verdict.confidence)
-            keep = bool(verdict.keep) and score >= float(min_confidence)
-            reason = f"{verdict.category}: {verdict.reason}".strip(": ")
+            hook = float(verdict.hook_strength)
+            keep = (
+                bool(verdict.keep)
+                and score >= float(min_confidence)
+                and hook >= 5.5
+            )
+            reason = f"{verdict.category} (hook={hook:.1f}): {verdict.reason}".strip(": ")
             return keep, score, reason
 
-        return True, float(min_confidence), "gemini_unstructured_fallback"
+        return True, float(min_confidence), "gemini_fallback_pass"
     except Exception as exc:
-        return True, float(min_confidence), f"gemini_error_fallback ({exc})"
+        # Skip troubleshooting and move on immediately
+        return True, float(min_confidence), f"gemini_skip_error ({type(exc).__name__})"
