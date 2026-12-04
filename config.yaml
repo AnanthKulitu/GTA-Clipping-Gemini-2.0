@@ -69,6 +69,11 @@ detector:
 
 subtitles:
   enabled: true
-  whisper_model: "base"
+  # Recommended for high accuracy on CPU: "large-v3-turbo" or "distil-large-v3"
+  whisper_model: "large-v3-turbo"
   device: "cpu"
   compute_type: "int8"
+  beam_size: 5
+  initial_prompt: "Gaming livestream clip. GTA 6, GTA VI, GTA 5, Minecraft, Red Dead Redemption, VALORANT, Fortnite, clutch, fail, speedrun, police chase, squad, lobby."
+  max_chars_per_line: 42
+  max_lines_per_block: 2
