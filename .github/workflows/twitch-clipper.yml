@@ -1,0 +1,56 @@
+name: Twitch Auto Clipper (No Twitch Key - 4x Daily)
+
+on:
+  schedule:
+    # Runs 4 times a day (every 6 hours: 00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clip-and-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Restore processed clip history
+        uses: actions/cache@v4
+        id: state-cache
+        with:
+          path: data/state.sqlite3
+          key: twitch-nokey-state-${{ github.run_id }}
+          restore-keys: |
+            twitch-nokey-state-
+
+      - name: Run Twitch Auto Clipper
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python -m app.main
+
+      - name: Upload Clips ZIP Artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: twitch-clips-${{ github.run_number }}
+          path: data/clips/*.mp4
+          if-no-files-found: warn
+          retention-days: 14
