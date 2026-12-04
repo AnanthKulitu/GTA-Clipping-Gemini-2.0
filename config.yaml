@@ -1,0 +1,26 @@
+streamers:
+  - kai_cenat
+  - xqc
+  - jynxzi
+  - caseoh_
+  - ishowspeed
+  - tarik
+  - caedrel
+  - summit1g
+
+discovery:
+  # Twitch clips filter range: last_day, last_week, last_month, all_time
+  clip_range: "last_day"
+  clips_checked_per_streamer: 8
+  min_clip_views: 500
+  max_approved_clips_per_run: 15
+
+download:
+  format: "bestvideo+bestaudio/best"
+  audio_bitrate: "192k"
+
+detector:
+  gemini_enabled: true
+  gemini_model: "gemini-2.5-flash"
+  gemini_min_confidence: 6.5
+  sample_frames: 3
