@@ -28,11 +28,14 @@ class StateDB:
             )
 
     def is_clip_processed(self, clip_id: str) -> bool:
-        cur = self.conn.execute(
-            "SELECT 1 FROM processed_clips WHERE clip_id = ? LIMIT 1",
-            (clip_id,),
-        )
-        return cur.fetchone() is not None
+        try:
+            cur = self.conn.execute(
+                "SELECT 1 FROM processed_clips WHERE clip_id = ? LIMIT 1",
+                (clip_id,),
+            )
+            return cur.fetchone() is not None
+        except Exception:
+            return False
 
     def mark_clip(
         self,
@@ -43,23 +46,29 @@ class StateDB:
         status: str,
         gemini_score: float = 0.0,
     ) -> None:
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT OR REPLACE INTO processed_clips
-                (clip_id, broadcaster_name, title, view_count, status, gemini_score, processed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clip_id,
-                    broadcaster_name,
-                    title,
-                    int(view_count),
-                    status,
-                    float(gemini_score),
-                    datetime.now(timezone.utc).isoformat(),
-                ),
-            )
+        try:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO processed_clips
+                    (clip_id, broadcaster_name, title, view_count, status, gemini_score, processed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clip_id,
+                        broadcaster_name,
+                        title,
+                        int(view_count),
+                        status,
+                        float(gemini_score),
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
+        except Exception:
+            pass
 
     def close(self) -> None:
-        self.conn.close()
+        try:
+            self.conn.close()
+        except Exception:
+            pass
