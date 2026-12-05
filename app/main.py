@@ -46,7 +46,9 @@ def get_media_info(filepath: str) -> tuple[bool, float]:
             "default=noprint_wrappers=1:nokey=1",
             filepath,
         ]
-        a_res = subprocess.run(a_cmd, capture_output=True, text=True, timeout=20, check=False)
+        a_res = subprocess.run(
+            a_cmd, capture_output=True, text=True, timeout=20, check=False
+        )
         if "audio" not in (a_res.stdout or "").lower():
             return False, 0.0
 
@@ -60,7 +62,9 @@ def get_media_info(filepath: str) -> tuple[bool, float]:
             "default=noprint_wrappers=1:nokey=1",
             filepath,
         ]
-        d_res = subprocess.run(d_cmd, capture_output=True, text=True, timeout=20, check=False)
+        d_res = subprocess.run(
+            d_cmd, capture_output=True, text=True, timeout=20, check=False
+        )
         duration = float((d_res.stdout or "0").strip() or "0")
         return True, max(0.0, duration)
     except Exception:
@@ -92,7 +96,7 @@ def download_and_normalize_mp4(
             clip_url,
         ]
         dl_res = subprocess.run(
-            dl_cmd, capture_output=True, text=True, timeout=120, check=False
+            dl_cmd, capture_output=True, text=True, timeout=90, check=False
         )
         if dl_res.returncode != 0 or not os.path.exists(raw_path):
             return False, 0.0
@@ -121,7 +125,7 @@ def download_and_normalize_mp4(
             final_mp4_path,
         ]
         ff_res = subprocess.run(
-            ff_cmd, capture_output=True, text=True, timeout=180, check=False
+            ff_cmd, capture_output=True, text=True, timeout=120, check=False
         )
         if ff_res.returncode != 0:
             return False, 0.0
@@ -154,7 +158,7 @@ def main() -> None:
         with open("config.yaml", "r", encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
     except Exception as exc:
-        print(f"[!] Failed reading config.yaml ({exc}), using defaults.")
+        print(f"[!] Failed reading config.yaml ({exc}), using defaults.", flush=True)
         cfg = {}
 
     streamers = [
@@ -178,9 +182,9 @@ def main() -> None:
     sub_cfg = cfg.get("subtitles", {})
 
     clip_range = str(disc.get("clip_range", "last_day"))
-    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 10))
+    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 6))
     min_clip_views = int(disc.get("min_clip_views", 500))
-    max_approved = int(disc.get("max_approved_clips_per_run", 15))
+    max_approved = int(disc.get("max_approved_clips_per_run", 5))
     max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 180))))
 
     db = StateDB(DB_PATH)
@@ -199,7 +203,7 @@ def main() -> None:
             except Exception:
                 continue
 
-        print(f"Scanning {len(streamers)} streamers...")
+        print(f"Scanning {len(streamers)} streamers...", flush=True)
         for streamer in streamers:
             try:
                 clips = fetch_streamer_clips_no_key(
@@ -217,11 +221,11 @@ def main() -> None:
                     seen_ids.add(clip_id)
                     candidates.append(clip)
             except Exception as exc:
-                print(f"  [!] Skipping streamer {streamer}: {type(exc).__name__}")
+                print(f"  [!] Skipping streamer {streamer}: {type(exc).__name__}", flush=True)
                 continue
 
         candidates.sort(key=lambda item: int(item.get("view_count", 0)), reverse=True)
-        print(f"Found {len(candidates)} new candidate clips.")
+        print(f"Found {len(candidates)} new candidate clips.", flush=True)
 
         approved_count = 0
         fmt = str(
@@ -230,19 +234,20 @@ def main() -> None:
                 "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b",
             )
         )
-        video_crf = int(dl_cfg.get("video_crf", 21))
+        video_crf = int(dl_cfg.get("video_crf", 22))
         audio_bitrate = str(dl_cfg.get("audio_bitrate", "192k"))
 
         gemini_enabled = bool(det_cfg.get("gemini_enabled", True))
         gemini_model = str(det_cfg.get("gemini_model", "gemini-2.5-flash"))
         min_confidence = float(det_cfg.get("gemini_min_confidence", 6.5))
-        sample_frames = int(det_cfg.get("sample_frames", 5))
+        sample_frames = int(det_cfg.get("sample_frames", 4))
 
         srt_enabled = bool(sub_cfg.get("enabled", True))
-        whisper_model = str(sub_cfg.get("whisper_model", "large-v3-turbo"))
+        whisper_model = str(sub_cfg.get("whisper_model", "base"))
         whisper_device = str(sub_cfg.get("device", "cpu"))
         whisper_compute = str(sub_cfg.get("compute_type", "int8"))
-        whisper_beam_size = int(sub_cfg.get("beam_size", 5))
+        whisper_beam_size = int(sub_cfg.get("beam_size", 1))
+        whisper_threads = int(sub_cfg.get("cpu_threads", 2))
         whisper_prompt = sub_cfg.get("initial_prompt")
         max_chars = int(sub_cfg.get("max_chars_per_line", 42))
         max_lines = int(sub_cfg.get("max_lines_per_block", 2))
@@ -265,7 +270,9 @@ def main() -> None:
             if gaming_only and b_name != "direct_url":
                 if not has_gaming_keyword(stream_name, b_name, gaming_keywords):
                     if views < 2500:
-                        db.mark_clip(clip_id, b_name, stream_name, views, "skipped_non_gaming_title")
+                        db.mark_clip(
+                            clip_id, b_name, stream_name, views, "skipped_non_gaming_title"
+                        )
                         continue
 
             base_name = (
@@ -275,6 +282,8 @@ def main() -> None:
             out_path = os.path.join(CLIPS_DIR, filename)
             srt_filename = f"{base_name}.srt"
             srt_path = os.path.join(CLIPS_DIR, srt_filename)
+
+            print(f"Processing [{b_name}] ({views} views): {stream_name}", flush=True)
 
             try:
                 ok, duration = download_and_normalize_mp4(
@@ -289,6 +298,7 @@ def main() -> None:
                     if os.path.exists(out_path):
                         os.remove(out_path)
                     db.mark_clip(clip_id, b_name, stream_name, views, "skipped_download")
+                    print(f"  [!] Skipped download/encode: {clip_id}", flush=True)
                     continue
 
                 if gemini_enabled:
@@ -319,6 +329,7 @@ def main() -> None:
                             initial_prompt=whisper_prompt,
                             max_chars_per_line=max_chars,
                             max_lines_per_block=max_lines,
+                            cpu_threads=whisper_threads,
                         )
                         if srt_ok:
                             created_srt = srt_filename
@@ -345,13 +356,14 @@ def main() -> None:
                         }
                     )
                     print(
-                        f"  [+] APPROVED ({duration:.1f}s, score={score:.1f}, srt={created_srt or 'none'}): {filename}"
+                        f"  [+] APPROVED ({duration:.1f}s, score={score:.1f}, srt={created_srt or 'none'}): {filename}",
+                        flush=True,
                     )
                 else:
                     if os.path.exists(out_path):
                         os.remove(out_path)
                     db.mark_clip(clip_id, b_name, stream_name, views, "rejected", score)
-                    print(f"  [-] REJECTED (score={score:.1f}): {reason}")
+                    print(f"  [-] REJECTED (score={score:.1f}): {reason}", flush=True)
 
             except Exception as exc:
                 for p in (out_path, srt_path):
@@ -361,11 +373,14 @@ def main() -> None:
                         except Exception:
                             pass
                 db.mark_clip(clip_id, b_name, stream_name, views, "skipped_error")
-                print(f"  [!] Skipping clip {clip_id}: {type(exc).__name__}")
+                print(f"  [!] Skipping clip {clip_id}: {type(exc).__name__}", flush=True)
                 continue
 
         write_metadata_json(approved_metadata)
-        print(f"Done. Approved {approved_count} gaming MP4 clips + SRTs + clips_metadata.json.")
+        print(
+            f"Done. Approved {approved_count} gaming MP4 clips + SRTs + clips_metadata.json.",
+            flush=True,
+        )
     finally:
         db.close()
 
