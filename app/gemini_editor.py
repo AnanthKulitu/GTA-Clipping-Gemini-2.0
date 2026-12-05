@@ -14,7 +14,7 @@ class ClipVerdict(BaseModel):
     reason: str
 
 
-def extract_sample_frames(video_path: str, num_frames: int = 5) -> list[bytes]:
+def extract_sample_frames(video_path: str, num_frames: int = 4) -> list[bytes]:
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return []
@@ -24,7 +24,7 @@ def extract_sample_frames(video_path: str, num_frames: int = 5) -> list[bytes]:
         if total_frames <= 0:
             return []
 
-        count = max(1, min(int(num_frames), 8))
+        count = max(1, min(int(num_frames), 6))
         frames_bytes: list[bytes] = []
 
         for i in range(count):
@@ -63,7 +63,7 @@ def evaluate_clip_with_gemini(
     duration_seconds: float,
     model_name: str = "gemini-2.5-flash",
     min_confidence: float = 6.5,
-    sample_frames: int = 5,
+    sample_frames: int = 4,
     gaming_only: bool = True,
 ) -> tuple[bool, float, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -125,6 +125,6 @@ def evaluate_clip_with_gemini(
             ).strip(": ")
             return keep, score, reason
 
-        return False, 0.0, "gemini_unstructured_reject"
+        return True, float(min_confidence), "gemini_fallback_pass"
     except Exception as exc:
         return True, float(min_confidence), f"gemini_skip_error ({type(exc).__name__})"
