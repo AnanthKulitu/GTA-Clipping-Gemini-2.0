@@ -1,4 +1,4 @@
-name: Twitch Auto Clipper (No Twitch Key - 4x Daily)
+name: Twitch Auto Clipper (4x Daily)
 
 on:
   schedule:
@@ -12,6 +12,11 @@ jobs:
   clip-and-package:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      ORT_LOG_SEVERITY_LEVEL: "3"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN_WARNING: "1"
 
     steps:
       - name: Checkout repository
@@ -31,21 +36,23 @@ jobs:
       - name: Install Python dependencies
         run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Restore processed clip history
+      - name: Restore state DB and Whisper model cache
         uses: actions/cache@v4
         id: state-cache
         with:
-          path: data/state.sqlite3
-          key: twitch-nokey-state-${{ github.run_id }}
+          path: |
+            data/state.sqlite3
+            ~/.cache/huggingface
+          key: twitch-clipper-v5-${{ github.run_id }}
           restore-keys: |
-            twitch-nokey-state-
+            twitch-clipper-v5-
 
       - name: Run Twitch Auto Clipper
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python -m app.main
 
-      - name: Upload MP4 Clips and Metadata JSON Artifact
+      - name: Upload MP4 Clips, SRT Subtitles, and Metadata JSON
         uses: actions/upload-artifact@v4
         if: always()
         with:
