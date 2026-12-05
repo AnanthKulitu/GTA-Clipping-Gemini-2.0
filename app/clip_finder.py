@@ -26,56 +26,62 @@ def _extract_clip_id_from_url(url: str) -> str:
 def fetch_streamer_clips_no_key(
     streamer: str,
     clip_range: str = "last_day",
-    limit: int = 8,
+    limit: int = 6,
 ) -> list[dict[str, Any]]:
     url = _build_clips_url(streamer, clip_range=clip_range)
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
-        "playlistend": max(1, min(int(limit), 50)),
+        "playlistend": max(1, min(int(limit), 30)),
         "skip_download": True,
+        "socket_timeout": 15,
     }
 
     results: list[dict[str, Any]] = []
-    with YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        if not info:
-            return results
+    try:
+        with YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not info:
+                return results
 
-        entries = info.get("entries") or [info]
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            clip_id = str(entry.get("id") or "").strip()
-            clip_url = str(entry.get("url") or entry.get("webpage_url") or "").strip()
-            if clip_url and not clip_url.startswith("http"):
-                clip_url = f"https://clips.twitch.tv/{clip_id}" if clip_id else ""
-            if not clip_id or not clip_url:
-                continue
+            entries = info.get("entries") or [info]
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                clip_id = str(entry.get("id") or "").strip()
+                clip_url = str(
+                    entry.get("url") or entry.get("webpage_url") or ""
+                ).strip()
+                if clip_url and not clip_url.startswith("http"):
+                    clip_url = f"https://clips.twitch.tv/{clip_id}" if clip_id else ""
+                if not clip_id or not clip_url:
+                    continue
 
-            views_raw = entry.get("view_count")
-            try:
-                views = int(views_raw) if views_raw is not None else 0
-            except (TypeError, ValueError):
-                views = 0
+                views_raw = entry.get("view_count")
+                try:
+                    views = int(views_raw) if views_raw is not None else 0
+                except (TypeError, ValueError):
+                    views = 0
 
-            broadcaster = str(
-                entry.get("uploader")
-                or entry.get("channel")
-                or streamer.strip()
-            )
-            title = str(entry.get("title") or "untitled")
+                broadcaster = str(
+                    entry.get("uploader")
+                    or entry.get("channel")
+                    or streamer.strip()
+                )
+                title = str(entry.get("title") or "untitled")
 
-            results.append(
-                {
-                    "id": clip_id,
-                    "broadcaster_name": broadcaster,
-                    "title": title,
-                    "view_count": views,
-                    "url": clip_url,
-                }
-            )
+                results.append(
+                    {
+                        "id": clip_id,
+                        "broadcaster_name": broadcaster,
+                        "title": title,
+                        "view_count": views,
+                        "url": clip_url,
+                    }
+                )
+    except Exception:
+        return results
 
     return results
 
