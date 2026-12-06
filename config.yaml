@@ -50,21 +50,23 @@ gaming_filter:
 
 discovery:
   clip_range: "last_day"
-  clips_checked_per_streamer: 6
+  clips_checked_per_streamer: 8
   min_clip_views: 500
   max_approved_clips_per_run: 5
   max_clip_seconds: 180
+  source_window_seconds: 45
 
 download:
   format: "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b"
-  video_crf: 22
+  video_crf: 21
   audio_bitrate: "192k"
 
 detector:
   gemini_enabled: true
   gemini_model: "gemini-2.5-flash"
-  gemini_min_confidence: 6.5
-  sample_frames: 4
+  gemini_min_confidence: 7.2
+  min_hook_strength: 6.5
+  sample_frames: 5
 
 subtitles:
   enabled: true
@@ -73,6 +75,6 @@ subtitles:
   compute_type: "int8"
   beam_size: 1
   cpu_threads: 2
-  initial_prompt: "Gaming livestream clip. GTA 6, GTA VI, GTA 5, Minecraft, Red Dead Redemption, VALORANT, Fortnite, clutch, fail, speedrun, police chase."
-  max_chars_per_line: 42
+  initial_prompt: "Gaming stream spoken captions. GTA 6, GTA 5, Minecraft, clutch, no way, let's go, bro, crazy, police."
+  max_chars_per_line: 28
   max_lines_per_block: 2
