@@ -8,13 +8,13 @@ from pydantic import BaseModel, Field
 class ClipVerdict(BaseModel):
     is_gaming: bool
     confidence: float = Field(ge=0.0, le=10.0)
-    category: str
     hook_strength: float = Field(ge=0.0, le=10.0)
+    category: str
     keep: bool
     reason: str
 
 
-def extract_sample_frames(video_path: str, num_frames: int = 4) -> list[bytes]:
+def extract_sample_frames(video_path: str, num_frames: int = 5) -> list[bytes]:
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return []
@@ -57,40 +57,42 @@ def extract_sample_frames(video_path: str, num_frames: int = 4) -> list[bytes]:
 
 def evaluate_clip_with_gemini(
     video_path: str,
-    title: str,
-    broadcaster: str,
+    stream_name: str,
+    creator_name: str,
+    game_name: str,
     view_count: int,
     duration_seconds: float,
     model_name: str = "gemini-2.5-flash",
-    min_confidence: float = 6.5,
-    sample_frames: int = 4,
+    min_confidence: float = 7.2,
+    min_hook_strength: float = 6.5,
+    sample_frames: int = 5,
     gaming_only: bool = True,
 ) -> tuple[bool, float, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return True, 7.0, "gemini_key_missing_pass"
+        return False, 0.0, "missing_gemini_api_key"
 
     frames = extract_sample_frames(video_path, num_frames=sample_frames)
     if not frames:
         return False, 0.0, "unreadable_frames"
 
     gaming_rule = (
-        "STRICT GAMING RULE: Set is_gaming=true ONLY if the frames clearly show video game gameplay "
-        "(such as GTA 6, GTA 5, Minecraft, Red Dead, shooters, RPGs, esports, etc.). "
-        "If it is Just Chatting, IRL, webcam-only talking, music, sports, or non-gaming content, "
-        "set is_gaming=false and keep=false.\n"
+        "STRICT GAMING RULE: Set is_gaming=true ONLY when video game gameplay is clearly visible "
+        "(GTA 6, GTA 5, Minecraft, Red Dead, VALORANT, Fortnite, Call of Duty, etc.). "
+        "Any Just Chatting, IRL, webcam-only talking, music, sports, or non-gaming content MUST have is_gaming=false and keep=false.\n"
         if gaming_only
         else ""
     )
 
     prompt = (
-        f"You are a strict gaming highlight clip curator.\n"
+        f"You are an aggressive highlight-only gaming editor. Reject anything boring.\n"
         f"{gaming_rule}"
-        f"Streamer: {broadcaster} | Stream/Clip Title: '{title}' | Views: {view_count} | Duration: {duration_seconds:.1f}s\n"
-        f"Examine these {len(frames)} sequential frames across the clip.\n"
-        f"Score confidence (0.0-10.0) and hook_strength (0.0-10.0) based on exciting gameplay action, "
-        f"clutches, fails, rage, police chases, or funny moments.\n"
-        f"Set keep=true only if is_gaming=true (when gaming_only is active), confidence >= {min_confidence}, and hook_strength >= 5.5."
+        f"Creator: {creator_name} | Stream Name: '{stream_name}' | Game: '{game_name or 'unknown'}' | "
+        f"Views: {view_count} | Duration: {duration_seconds:.1f}s\n"
+        f"Inspect these {len(frames)} sequential frames.\n"
+        f"Reward intense action, clutches, crazy fails, big reactions, chaos, high-stakes fights/chases, or genuinely hilarious moments.\n"
+        f"REJECT boring clips: slow walking/driving, sitting in menus/lobbies/inventory, AFK, quiet talking, or filler.\n"
+        f"Set keep=true ONLY if is_gaming=true (when gaming_only=true), confidence >= {min_confidence}, and hook_strength >= {min_hook_strength}."
     )
 
     contents: list = [prompt] + [
@@ -106,7 +108,7 @@ def evaluate_clip_with_gemini(
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=ClipVerdict,
-                temperature=0.15,
+                temperature=0.1,
             ),
         )
         verdict = response.parsed
@@ -118,13 +120,14 @@ def evaluate_clip_with_gemini(
                 gaming_ok
                 and bool(verdict.keep)
                 and score >= float(min_confidence)
-                and hook >= 5.5
+                and hook >= float(min_hook_strength)
             )
             reason = (
-                f"gaming={verdict.is_gaming} | {verdict.category} (hook={hook:.1f}): {verdict.reason}"
+                f"gaming={verdict.is_gaming} | {verdict.category} "
+                f"(conf={score:.1f}, hook={hook:.1f}): {verdict.reason}"
             ).strip(": ")
             return keep, score, reason
 
-        return True, float(min_confidence), "gemini_fallback_pass"
+        return False, 0.0, "gemini_unstructured_reject"
     except Exception as exc:
-        return True, float(min_confidence), f"gemini_skip_error ({type(exc).__name__})"
+        return False, 0.0, f"gemini_error_skip ({type(exc).__name__})"
