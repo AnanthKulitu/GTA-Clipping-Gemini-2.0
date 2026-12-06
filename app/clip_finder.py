@@ -23,10 +23,79 @@ def _extract_clip_id_from_url(url: str) -> str:
     return cleaned[-32:] if cleaned else "direct_clip"
 
 
+def _format_hms(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    secs = total % 60
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def resolve_source_stream_info(clip_url: str) -> dict[str, Any]:
+    """Fetches detailed clip metadata so we can slice from the original stream (VOD) when available."""
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "socket_timeout": 15,
+    }
+    info: dict[str, Any] = {}
+    try:
+        with YoutubeDL(ydl_opts) as ydl:
+            extracted = ydl.extract_info(clip_url, download=False)
+            if isinstance(extracted, dict):
+                info = extracted
+    except Exception:
+        return {}
+
+    vod_id = str(info.get("vod_id") or info.get("stream_id") or "").strip()
+    vod_url = str(info.get("vod_url") or "").strip()
+    if not vod_url and vod_id:
+        vod_url = f"https://www.twitch.tv/videos/{vod_id}"
+
+    offset_sec: float | None = None
+    for key in ("vod_offset", "start_time", "offset"):
+        val = info.get(key)
+        if val is not None:
+            try:
+                num = float(val)
+                if num >= 0:
+                    offset_sec = round(num, 2)
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    creator_name = str(
+        info.get("uploader")
+        or info.get("channel")
+        or info.get("creator")
+        or ""
+    ).strip()
+
+    stream_name = str(
+        info.get("stream_title")
+        or info.get("series_title")
+        or info.get("title")
+        or ""
+    ).strip()
+
+    game_name = str(info.get("game") or info.get("category") or "").strip()
+
+    return {
+        "creator_name": creator_name,
+        "stream_name": stream_name,
+        "game_name": game_name,
+        "vod_url": vod_url,
+        "vod_offset_seconds": offset_sec,
+        "vod_time_hms": _format_hms(offset_sec) if offset_sec is not None else None,
+        "clip_url": str(info.get("webpage_url") or info.get("url") or clip_url).strip(),
+    }
+
+
 def fetch_streamer_clips_no_key(
     streamer: str,
     clip_range: str = "last_day",
-    limit: int = 6,
+    limit: int = 8,
 ) -> list[dict[str, Any]]:
     url = _build_clips_url(streamer, clip_range=clip_range)
     ydl_opts = {
@@ -64,18 +133,22 @@ def fetch_streamer_clips_no_key(
                 except (TypeError, ValueError):
                     views = 0
 
-                broadcaster = str(
+                creator = str(
                     entry.get("uploader")
                     or entry.get("channel")
                     or streamer.strip()
-                )
-                title = str(entry.get("title") or "untitled")
+                ).strip()
+                stream_title = str(
+                    entry.get("stream_title") or entry.get("title") or "untitled_stream"
+                ).strip()
+                game_name = str(entry.get("game") or entry.get("category") or "").strip()
 
                 results.append(
                     {
                         "id": clip_id,
-                        "broadcaster_name": broadcaster,
-                        "title": title,
+                        "creator_name": creator,
+                        "stream_name": stream_title,
+                        "game_name": game_name,
                         "view_count": views,
                         "url": clip_url,
                     }
@@ -96,8 +169,9 @@ def build_direct_clip_candidates(clip_urls: list[str]) -> list[dict[str, Any]]:
         candidates.append(
             {
                 "id": clip_id,
-                "broadcaster_name": "direct_url",
-                "title": f"direct_{clip_id}",
+                "creator_name": "direct_url",
+                "stream_name": f"stream_{clip_id}",
+                "game_name": "",
                 "view_count": 999999,
                 "url": url,
             }
