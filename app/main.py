@@ -84,40 +84,85 @@ def slice_from_source_stream(
     max_seconds: int,
     source_window_seconds: int,
 ) -> tuple[bool, float, str]:
-    """Slices directly from the original stream (VOD) when available; otherwise skips."""
+    """Slices directly from the original stream (VOD) when available; falls back to the clip URL."""
     vod_url = str(source_info.get("vod_url") or "").strip()
     offset = source_info.get("vod_offset_seconds")
 
-    if not vod_url or offset is None:
-        return False, 0.0, "no_original_stream_vod_timestamp"
-
-    start_sec = max(0.0, float(offset) - 5.0)
-    slice_len = min(max_seconds, max(10, int(source_window_seconds)))
-    end_sec = start_sec + slice_len
-
     raw_path = f"{final_mp4_path}.raw.mp4"
     try:
-        dl_cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--socket-timeout",
-            "20",
-            "--download-sections",
-            f"*{start_sec:.2f}-{end_sec:.2f}",
-            "-f",
-            fmt,
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            raw_path,
-            vod_url,
-        ]
-        dl_res = subprocess.run(
-            dl_cmd, capture_output=True, text=True, timeout=120, check=False
-        )
-        if dl_res.returncode != 0 or not os.path.exists(raw_path):
-            return False, 0.0, "vod_section_download_failed"
+        if vod_url and offset is not None:
+            start_sec = max(0.0, float(offset) - 5.0)
+            slice_len = min(max_seconds, max(10, int(source_window_seconds)))
+            end_sec = start_sec + slice_len
+
+            dl_cmd = [
+                "yt-dlp",
+                "--no-playlist",
+                "--no-warnings",
+                "--socket-timeout",
+                "20",
+                "--download-sections",
+                f"*{start_sec:.2f}-{end_sec:.2f}",
+                "-f",
+                fmt,
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                raw_path,
+                vod_url,
+            ]
+            dl_res = subprocess.run(
+                dl_cmd, capture_output=True, text=True, timeout=120, check=False
+            )
+            if dl_res.returncode == 0 and os.path.exists(raw_path):
+                source_label = "sliced_from_original_stream"
+            else:
+                if os.path.exists(raw_path):
+                    try:
+                        os.remove(raw_path)
+                    except Exception:
+                        pass
+                dl_cmd = [
+                    "yt-dlp",
+                    "--no-playlist",
+                    "--no-warnings",
+                    "--socket-timeout",
+                    "20",
+                    "-f",
+                    fmt,
+                    "--merge-output-format",
+                    "mp4",
+                    "-o",
+                    raw_path,
+                    fallback_clip_url,
+                ]
+                dl_res = subprocess.run(
+                    dl_cmd, capture_output=True, text=True, timeout=90, check=False
+                )
+                if dl_res.returncode != 0 or not os.path.exists(raw_path):
+                    return False, 0.0, "download_failed"
+                source_label = "fallback_clip_url"
+        else:
+            dl_cmd = [
+                "yt-dlp",
+                "--no-playlist",
+                "--no-warnings",
+                "--socket-timeout",
+                "20",
+                "-f",
+                fmt,
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                raw_path,
+                fallback_clip_url,
+            ]
+            dl_res = subprocess.run(
+                dl_cmd, capture_output=True, text=True, timeout=90, check=False
+            )
+            if dl_res.returncode != 0 or not os.path.exists(raw_path):
+                return False, 0.0, "download_failed"
+            source_label = "direct_clip_url"
 
         ff_cmd = [
             "ffmpeg",
@@ -152,9 +197,9 @@ def slice_from_source_stream(
         if not has_audio or duration <= 0:
             return False, 0.0, "missing_audio_or_zero_duration"
 
-        return True, duration, "sliced_from_original_stream"
+        return True, duration, source_label
     except Exception as exc:
-        return False, 0.0, f"stream_slice_error_{type(exc).__name__}"
+        return False, 0.0, f"slice_error_{type(exc).__name__}"
     finally:
         if os.path.exists(raw_path):
             try:
@@ -384,6 +429,7 @@ def main() -> None:
                             "creator_name": creator_name,
                             "stream_name": stream_name,
                             "game_name": game_name or None,
+                            "source_type": slice_status,
                             "selection_timestamp": selected_at,
                             "vod_timestamp": {
                                 "vod_offset_seconds": source_info.get("vod_offset_seconds"),
