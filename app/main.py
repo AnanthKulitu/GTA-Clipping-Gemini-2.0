@@ -8,6 +8,7 @@ import yaml
 from app.clip_finder import (
     build_direct_clip_candidates,
     fetch_streamer_clips_no_key,
+    resolve_source_stream_info,
 )
 from app.gemini_editor import evaluate_clip_with_gemini
 from app.state import StateDB
@@ -23,10 +24,12 @@ def sanitize(text: str) -> str:
     return cleaned[:50] if cleaned else "clip"
 
 
-def has_gaming_keyword(title: str, broadcaster: str, keywords: list[str]) -> bool:
+def has_gaming_signal(
+    stream_name: str, creator_name: str, game_name: str, keywords: list[str]
+) -> bool:
     if not keywords:
         return True
-    haystack = f"{title} {broadcaster}".lower()
+    haystack = f"{stream_name} {creator_name} {game_name}".lower()
     return any(kw.strip().lower() in haystack for kw in keywords if kw and kw.strip())
 
 
@@ -71,14 +74,27 @@ def get_media_info(filepath: str) -> tuple[bool, float]:
         return False, 0.0
 
 
-def download_and_normalize_mp4(
-    clip_url: str,
+def slice_from_source_stream(
+    source_info: dict,
+    fallback_clip_url: str,
     final_mp4_path: str,
     fmt: str,
     video_crf: int,
     audio_bitrate: str,
     max_seconds: int,
-) -> tuple[bool, float]:
+    source_window_seconds: int,
+) -> tuple[bool, float, str]:
+    """Slices directly from the original stream (VOD) when available; otherwise skips."""
+    vod_url = str(source_info.get("vod_url") or "").strip()
+    offset = source_info.get("vod_offset_seconds")
+
+    if not vod_url or offset is None:
+        return False, 0.0, "no_original_stream_vod_timestamp"
+
+    start_sec = max(0.0, float(offset) - 5.0)
+    slice_len = min(max_seconds, max(10, int(source_window_seconds)))
+    end_sec = start_sec + slice_len
+
     raw_path = f"{final_mp4_path}.raw.mp4"
     try:
         dl_cmd = [
@@ -87,19 +103,21 @@ def download_and_normalize_mp4(
             "--no-warnings",
             "--socket-timeout",
             "20",
+            "--download-sections",
+            f"*{start_sec:.2f}-{end_sec:.2f}",
             "-f",
             fmt,
             "--merge-output-format",
             "mp4",
             "-o",
             raw_path,
-            clip_url,
+            vod_url,
         ]
         dl_res = subprocess.run(
-            dl_cmd, capture_output=True, text=True, timeout=90, check=False
+            dl_cmd, capture_output=True, text=True, timeout=120, check=False
         )
         if dl_res.returncode != 0 or not os.path.exists(raw_path):
-            return False, 0.0
+            return False, 0.0, "vod_section_download_failed"
 
         ff_cmd = [
             "ffmpeg",
@@ -128,15 +146,15 @@ def download_and_normalize_mp4(
             ff_cmd, capture_output=True, text=True, timeout=120, check=False
         )
         if ff_res.returncode != 0:
-            return False, 0.0
+            return False, 0.0, "ffmpeg_encode_failed"
 
         has_audio, duration = get_media_info(final_mp4_path)
         if not has_audio or duration <= 0:
-            return False, 0.0
+            return False, 0.0, "missing_audio_or_zero_duration"
 
-        return True, duration
-    except Exception:
-        return False, 0.0
+        return True, duration, "sliced_from_original_stream"
+    except Exception as exc:
+        return False, 0.0, f"stream_slice_error_{type(exc).__name__}"
     finally:
         if os.path.exists(raw_path):
             try:
@@ -182,10 +200,13 @@ def main() -> None:
     sub_cfg = cfg.get("subtitles", {})
 
     clip_range = str(disc.get("clip_range", "last_day"))
-    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 6))
+    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 8))
     min_clip_views = int(disc.get("min_clip_views", 500))
     max_approved = int(disc.get("max_approved_clips_per_run", 5))
     max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 180))))
+    source_window_seconds = min(
+        max_clip_seconds, max(10, int(disc.get("source_window_seconds", 45)))
+    )
 
     db = StateDB(DB_PATH)
     approved_metadata: list[dict] = []
@@ -225,7 +246,7 @@ def main() -> None:
                 continue
 
         candidates.sort(key=lambda item: int(item.get("view_count", 0)), reverse=True)
-        print(f"Found {len(candidates)} new candidate clips.", flush=True)
+        print(f"Found {len(candidates)} new candidate leads.", flush=True)
 
         approved_count = 0
         fmt = str(
@@ -234,13 +255,14 @@ def main() -> None:
                 "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b",
             )
         )
-        video_crf = int(dl_cfg.get("video_crf", 22))
+        video_crf = int(dl_cfg.get("video_crf", 21))
         audio_bitrate = str(dl_cfg.get("audio_bitrate", "192k"))
 
         gemini_enabled = bool(det_cfg.get("gemini_enabled", True))
         gemini_model = str(det_cfg.get("gemini_model", "gemini-2.5-flash"))
-        min_confidence = float(det_cfg.get("gemini_min_confidence", 6.5))
-        sample_frames = int(det_cfg.get("sample_frames", 4))
+        min_confidence = float(det_cfg.get("gemini_min_confidence", 7.2))
+        min_hook = float(det_cfg.get("min_hook_strength", 6.5))
+        sample_frames = int(det_cfg.get("sample_frames", 5))
 
         srt_enabled = bool(sub_cfg.get("enabled", True))
         whisper_model = str(sub_cfg.get("whisper_model", "base"))
@@ -249,7 +271,7 @@ def main() -> None:
         whisper_beam_size = int(sub_cfg.get("beam_size", 1))
         whisper_threads = int(sub_cfg.get("cpu_threads", 2))
         whisper_prompt = sub_cfg.get("initial_prompt")
-        max_chars = int(sub_cfg.get("max_chars_per_line", 42))
+        max_chars = int(sub_cfg.get("max_chars_per_line", 28))
         max_lines = int(sub_cfg.get("max_lines_per_block", 2))
 
         for clip in candidates:
@@ -260,56 +282,71 @@ def main() -> None:
             if not clip_id:
                 continue
 
-            b_name = str(clip.get("broadcaster_name") or "streamer")
-            stream_name = str(clip.get("title") or "untitled")
+            creator_name = str(clip.get("creator_name") or "streamer").strip()
+            stream_name = str(clip.get("stream_name") or "untitled_stream").strip()
+            game_name = str(clip.get("game_name") or "").strip()
             views = int(clip.get("view_count", 0))
             url = str(clip.get("url") or "")
             if not url:
                 continue
 
-            if gaming_only and b_name != "direct_url":
-                if not has_gaming_keyword(stream_name, b_name, gaming_keywords):
-                    if views < 2500:
-                        db.mark_clip(
-                            clip_id, b_name, stream_name, views, "skipped_non_gaming_title"
-                        )
-                        continue
-
-            base_name = (
-                f"{sanitize(b_name)}_{views}views_{sanitize(stream_name)}_{sanitize(clip_id[:8])}"
-            )
-            filename = f"{base_name}.mp4"
-            out_path = os.path.join(CLIPS_DIR, filename)
-            srt_filename = f"{base_name}.srt"
-            srt_path = os.path.join(CLIPS_DIR, srt_filename)
-
-            print(f"Processing [{b_name}] ({views} views): {stream_name}", flush=True)
+            print(f"Checking [{creator_name}] -> '{stream_name}' ({views} views)", flush=True)
 
             try:
-                ok, duration = download_and_normalize_mp4(
-                    clip_url=url,
+                source_info = resolve_source_stream_info(url)
+                if source_info.get("creator_name"):
+                    creator_name = str(source_info["creator_name"])
+                if source_info.get("stream_name"):
+                    stream_name = str(source_info["stream_name"])
+                if source_info.get("game_name"):
+                    game_name = str(source_info["game_name"])
+
+                if gaming_only and creator_name != "direct_url":
+                    if not has_gaming_signal(
+                        stream_name, creator_name, game_name, gaming_keywords
+                    ):
+                        db.mark_clip(
+                            clip_id, creator_name, stream_name, views, "skipped_non_gaming"
+                        )
+                        print("  [-] Skipped: non-gaming stream/metadata.", flush=True)
+                        continue
+
+                base_name = (
+                    f"{sanitize(creator_name)}_{views}views_{sanitize(stream_name)}_{sanitize(clip_id[:8])}"
+                )
+                filename = f"{base_name}.mp4"
+                out_path = os.path.join(CLIPS_DIR, filename)
+                srt_filename = f"{base_name}.srt"
+                srt_path = os.path.join(CLIPS_DIR, srt_filename)
+
+                ok, duration, slice_status = slice_from_source_stream(
+                    source_info=source_info,
+                    fallback_clip_url=url,
                     final_mp4_path=out_path,
                     fmt=fmt,
                     video_crf=video_crf,
                     audio_bitrate=audio_bitrate,
                     max_seconds=max_clip_seconds,
+                    source_window_seconds=source_window_seconds,
                 )
                 if not ok:
                     if os.path.exists(out_path):
                         os.remove(out_path)
-                    db.mark_clip(clip_id, b_name, stream_name, views, "skipped_download")
-                    print(f"  [!] Skipped download/encode: {clip_id}", flush=True)
+                    db.mark_clip(clip_id, creator_name, stream_name, views, slice_status)
+                    print(f"  [!] Skipped ({slice_status}): {clip_id}", flush=True)
                     continue
 
                 if gemini_enabled:
                     keep, score, reason = evaluate_clip_with_gemini(
                         video_path=out_path,
-                        title=stream_name,
-                        broadcaster=b_name,
+                        stream_name=stream_name,
+                        creator_name=creator_name,
+                        game_name=game_name,
                         view_count=views,
                         duration_seconds=duration,
                         model_name=gemini_model,
                         min_confidence=min_confidence,
+                        min_hook_strength=min_hook,
                         sample_frames=sample_frames,
                         gaming_only=gaming_only,
                     )
@@ -336,15 +373,22 @@ def main() -> None:
 
                     selected_at = datetime.now(timezone.utc).isoformat()
                     approved_count += 1
-                    db.mark_clip(clip_id, b_name, stream_name, views, "approved", score)
+                    db.mark_clip(
+                        clip_id, creator_name, stream_name, views, "approved", score
+                    )
                     approved_metadata.append(
                         {
                             "clip_id": clip_id,
                             "clip_file": filename,
                             "subtitle_file": created_srt,
-                            "streamer_name": b_name,
+                            "creator_name": creator_name,
                             "stream_name": stream_name,
+                            "game_name": game_name or None,
                             "selection_timestamp": selected_at,
+                            "vod_timestamp": {
+                                "vod_offset_seconds": source_info.get("vod_offset_seconds"),
+                                "vod_time_hms": source_info.get("vod_time_hms"),
+                            },
                             "clip_window_seconds": {
                                 "start": 0.0,
                                 "end": round(duration, 2),
@@ -356,13 +400,19 @@ def main() -> None:
                         }
                     )
                     print(
-                        f"  [+] APPROVED ({duration:.1f}s, score={score:.1f}, srt={created_srt or 'none'}): {filename}",
+                        f"  [+] APPROVED ({duration:.1f}s, score={score:.1f}): {filename}",
                         flush=True,
                     )
                 else:
-                    if os.path.exists(out_path):
-                        os.remove(out_path)
-                    db.mark_clip(clip_id, b_name, stream_name, views, "rejected", score)
+                    for p in (out_path, srt_path):
+                        if os.path.exists(p):
+                            try:
+                                os.remove(p)
+                            except Exception:
+                                pass
+                    db.mark_clip(
+                        clip_id, creator_name, stream_name, views, "rejected", score
+                    )
                     print(f"  [-] REJECTED (score={score:.1f}): {reason}", flush=True)
 
             except Exception as exc:
@@ -372,13 +422,17 @@ def main() -> None:
                             os.remove(p)
                         except Exception:
                             pass
-                db.mark_clip(clip_id, b_name, stream_name, views, "skipped_error")
-                print(f"  [!] Skipping clip {clip_id}: {type(exc).__name__}", flush=True)
+                db.mark_clip(
+                    clip_id, creator_name, stream_name, views, "skipped_error"
+                )
+                print(
+                    f"  [!] Skipping clip {clip_id}: {type(exc).__name__}", flush=True
+                )
                 continue
 
         write_metadata_json(approved_metadata)
         print(
-            f"Done. Approved {approved_count} gaming MP4 clips + SRTs + clips_metadata.json.",
+            f"Done. Approved {approved_count} gaming stream clips + caption SRTs + clips_metadata.json.",
             flush=True,
         )
     finally:
