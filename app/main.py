@@ -18,19 +18,21 @@ CLIPS_DIR = "data/clips"
 DB_PATH = "data/state.sqlite3"
 METADATA_PATH = os.path.join(CLIPS_DIR, "clips_metadata.json")
 
+NON_GAMING_CATEGORIES = {
+    "just chatting",
+    "irl",
+    "music",
+    "sports",
+    "pools, hot tubs, and beaches",
+    "talk shows & podcasts",
+    "art",
+    "asmr",
+}
+
 
 def sanitize(text: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (text or "").strip()).strip("_")
     return cleaned[:50] if cleaned else "clip"
-
-
-def has_gaming_signal(
-    stream_name: str, creator_name: str, game_name: str, keywords: list[str]
-) -> bool:
-    if not keywords:
-        return True
-    haystack = f"{stream_name} {creator_name} {game_name}".lower()
-    return any(kw.strip().lower() in haystack for kw in keywords if kw and kw.strip())
 
 
 def get_media_info(filepath: str) -> tuple[bool, float]:
@@ -237,7 +239,6 @@ def main() -> None:
 
     game_cfg = cfg.get("gaming_filter", {})
     gaming_only = bool(game_cfg.get("enabled", True))
-    gaming_keywords = [str(k) for k in (game_cfg.get("keywords") or [])]
 
     disc = cfg.get("discovery", {})
     dl_cfg = cfg.get("download", {})
@@ -246,7 +247,7 @@ def main() -> None:
 
     clip_range = str(disc.get("clip_range", "last_day"))
     clips_per_streamer = int(disc.get("clips_checked_per_streamer", 8))
-    min_clip_views = int(disc.get("min_clip_views", 500))
+    min_clip_views = int(disc.get("min_clip_views", 200))
     max_approved = int(disc.get("max_approved_clips_per_run", 5))
     max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 180))))
     source_window_seconds = min(
@@ -346,15 +347,15 @@ def main() -> None:
                 if source_info.get("game_name"):
                     game_name = str(source_info["game_name"])
 
-                if gaming_only and creator_name != "direct_url":
-                    if not has_gaming_signal(
-                        stream_name, creator_name, game_name, gaming_keywords
-                    ):
-                        db.mark_clip(
-                            clip_id, creator_name, stream_name, views, "skipped_non_gaming"
-                        )
-                        print("  [-] Skipped: non-gaming stream/metadata.", flush=True)
-                        continue
+                if gaming_only and game_name.strip().lower() in NON_GAMING_CATEGORIES:
+                    db.mark_clip(
+                        clip_id, creator_name, stream_name, views, "skipped_non_gaming_category"
+                    )
+                    print(
+                        f"  [-] Skipped: non-gaming category '{game_name}'.",
+                        flush=True,
+                    )
+                    continue
 
                 base_name = (
                     f"{sanitize(creator_name)}_{views}views_{sanitize(stream_name)}_{sanitize(clip_id[:8])}"
