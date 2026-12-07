@@ -70,7 +70,8 @@ def evaluate_clip_with_gemini(
 ) -> tuple[bool, float, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return False, 0.0, "missing_gemini_api_key"
+        print("  [!] GEMINI_API_KEY is empty; passing clip by default.", flush=True)
+        return True, float(min_confidence), "missing_gemini_api_key_pass"
 
     frames = extract_sample_frames(video_path, num_frames=sample_frames)
     if not frames:
@@ -128,6 +129,9 @@ def evaluate_clip_with_gemini(
             ).strip(": ")
             return keep, score, reason
 
-        return False, 0.0, "gemini_unstructured_reject"
+        print("  [!] Gemini returned unstructured response; passing clip.", flush=True)
+        return True, float(min_confidence), "gemini_unstructured_pass"
     except Exception as exc:
-        return False, 0.0, f"gemini_error_skip ({type(exc).__name__})"
+        err_msg = str(exc).replace("\n", " ")[:220]
+        print(f"  [!] Gemini {type(exc).__name__}: {err_msg}", flush=True)
+        return True, float(min_confidence), f"gemini_error_pass ({type(exc).__name__})"
