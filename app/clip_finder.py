@@ -2,6 +2,25 @@ import re
 from typing import Any
 from yt_dlp import YoutubeDL
 
+CLIPPER_NOISE_PATTERNS = (
+    "compilation",
+    "clip dump",
+    "best clips",
+    "top clips",
+    "highlights",
+    "tiktok",
+    "yt shorts",
+    "youtube shorts",
+    "reupload",
+    "clip channel",
+    "clips channel",
+)
+
+
+def is_likely_third_party_clipper(title: str, creator: str) -> bool:
+    haystack = f"{title} {creator}".lower()
+    return any(pat in haystack for pat in CLIPPER_NOISE_PATTERNS)
+
 
 def _build_clips_url(streamer: str, clip_range: str = "last_day") -> str:
     slug = streamer.strip().lower().lstrip("@")
@@ -31,8 +50,8 @@ def _format_hms(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
-def resolve_source_stream_info(clip_url: str) -> dict[str, Any]:
-    """Fetches detailed clip metadata so we can slice from the original stream (VOD) when available."""
+def resolve_source_stream_info(clip_url: str, fallback_streamer: str = "") -> dict[str, Any]:
+    """Extracts creator name, original stream/VOD link, timestamp offset, and game info."""
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -46,15 +65,20 @@ def resolve_source_stream_info(clip_url: str) -> dict[str, Any]:
             if isinstance(extracted, dict):
                 info = extracted
     except Exception:
-        return {}
+        info = {}
 
-    vod_id = str(info.get("vod_id") or info.get("stream_id") or "").strip()
+    vod_id = str(
+        info.get("vod_id")
+        or info.get("stream_id")
+        or info.get("broadcast_id")
+        or ""
+    ).strip()
     vod_url = str(info.get("vod_url") or "").strip()
     if not vod_url and vod_id:
         vod_url = f"https://www.twitch.tv/videos/{vod_id}"
 
     offset_sec: float | None = None
-    for key in ("vod_offset", "start_time", "offset"):
+    for key in ("vod_offset", "start_time", "offset", "timestamp"):
         val = info.get(key)
         if val is not None:
             try:
@@ -69,21 +93,33 @@ def resolve_source_stream_info(clip_url: str) -> dict[str, Any]:
         info.get("uploader")
         or info.get("channel")
         or info.get("creator")
+        or info.get("uploader_id")
+        or fallback_streamer
         or ""
     ).strip()
+
+    stream_link = vod_url or (
+        f"https://www.twitch.tv/{creator_name.lower()}" if creator_name else None
+    )
 
     stream_name = str(
         info.get("stream_title")
         or info.get("series_title")
         or info.get("title")
+        or "untitled_stream"
+    ).strip()
+
+    game_name = str(
+        info.get("game")
+        or info.get("category")
+        or info.get("series")
         or ""
     ).strip()
 
-    game_name = str(info.get("game") or info.get("category") or "").strip()
-
     return {
-        "creator_name": creator_name,
+        "creator_name": creator_name or "unknown_creator",
         "stream_name": stream_name,
+        "stream_link": stream_link,
         "game_name": game_name,
         "vod_url": vod_url,
         "vod_offset_seconds": offset_sec,
@@ -95,7 +131,7 @@ def resolve_source_stream_info(clip_url: str) -> dict[str, Any]:
 def fetch_streamer_clips_no_key(
     streamer: str,
     clip_range: str = "last_day",
-    limit: int = 8,
+    limit: int = 10,
 ) -> list[dict[str, Any]]:
     url = _build_clips_url(streamer, clip_range=clip_range)
     ydl_opts = {
@@ -141,7 +177,12 @@ def fetch_streamer_clips_no_key(
                 stream_title = str(
                     entry.get("stream_title") or entry.get("title") or "untitled_stream"
                 ).strip()
-                game_name = str(entry.get("game") or entry.get("category") or "").strip()
+                game_name = str(
+                    entry.get("game") or entry.get("category") or ""
+                ).strip()
+
+                if is_likely_third_party_clipper(stream_title, creator):
+                    continue
 
                 results.append(
                     {
@@ -169,7 +210,7 @@ def build_direct_clip_candidates(clip_urls: list[str]) -> list[dict[str, Any]]:
         candidates.append(
             {
                 "id": clip_id,
-                "creator_name": "direct_url",
+                "creator_name": "creator",
                 "stream_name": f"stream_{clip_id}",
                 "game_name": "",
                 "view_count": 999999,
