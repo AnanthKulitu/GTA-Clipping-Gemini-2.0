@@ -246,8 +246,8 @@ def main() -> None:
     sub_cfg = cfg.get("subtitles", {})
 
     clip_range = str(disc.get("clip_range", "last_day"))
-    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 8))
-    min_clip_views = int(disc.get("min_clip_views", 200))
+    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 10))
+    min_clip_views = int(disc.get("min_clip_views", 300))
     max_approved = int(disc.get("max_approved_clips_per_run", 5))
     max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 180))))
     source_window_seconds = min(
@@ -306,9 +306,9 @@ def main() -> None:
 
         gemini_enabled = bool(det_cfg.get("gemini_enabled", True))
         gemini_model = str(det_cfg.get("gemini_model", "gemini-2.5-flash"))
-        min_confidence = float(det_cfg.get("gemini_min_confidence", 7.2))
-        min_hook = float(det_cfg.get("min_hook_strength", 6.5))
-        sample_frames = int(det_cfg.get("sample_frames", 5))
+        min_confidence = float(det_cfg.get("gemini_min_confidence", 7.8))
+        min_hook = float(det_cfg.get("min_hook_strength", 7.2))
+        sample_frames = int(det_cfg.get("sample_frames", 6))
 
         srt_enabled = bool(sub_cfg.get("enabled", True))
         whisper_model = str(sub_cfg.get("whisper_model", "base"))
@@ -339,13 +339,16 @@ def main() -> None:
             print(f"Checking [{creator_name}] -> '{stream_name}' ({views} views)", flush=True)
 
             try:
-                source_info = resolve_source_stream_info(url)
+                source_info = resolve_source_stream_info(
+                    url, fallback_streamer=creator_name
+                )
                 if source_info.get("creator_name"):
                     creator_name = str(source_info["creator_name"])
                 if source_info.get("stream_name"):
                     stream_name = str(source_info["stream_name"])
                 if source_info.get("game_name"):
                     game_name = str(source_info["game_name"])
+                stream_link = source_info.get("stream_link")
 
                 if gaming_only and game_name.strip().lower() in NON_GAMING_CATEGORIES:
                     db.mark_clip(
@@ -382,8 +385,9 @@ def main() -> None:
                     print(f"  [!] Skipped ({slice_status}): {clip_id}", flush=True)
                     continue
 
+                resolved_game = game_name or "Unknown Game"
                 if gemini_enabled:
-                    keep, score, reason = evaluate_clip_with_gemini(
+                    keep, score, reason, resolved_game = evaluate_clip_with_gemini(
                         video_path=out_path,
                         stream_name=stream_name,
                         creator_name=creator_name,
@@ -429,7 +433,8 @@ def main() -> None:
                             "subtitle_file": created_srt,
                             "creator_name": creator_name,
                             "stream_name": stream_name,
-                            "game_name": game_name or None,
+                            "stream_link": stream_link,
+                            "game_name": resolved_game,
                             "source_type": slice_status,
                             "selection_timestamp": selected_at,
                             "vod_timestamp": {
@@ -447,7 +452,7 @@ def main() -> None:
                         }
                     )
                     print(
-                        f"  [+] APPROVED ({duration:.1f}s, score={score:.1f}): {filename}",
+                        f"  [+] APPROVED [{resolved_game}] ({duration:.1f}s, score={score:.1f}): {filename}",
                         flush=True,
                     )
                 else:
