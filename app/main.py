@@ -317,8 +317,11 @@ def main() -> None:
         whisper_beam_size = int(sub_cfg.get("beam_size", 1))
         whisper_threads = int(sub_cfg.get("cpu_threads", 2))
         whisper_prompt = sub_cfg.get("initial_prompt")
-        max_chars = int(sub_cfg.get("max_chars_per_line", 28))
+        max_chars = int(sub_cfg.get("max_chars_per_line", 26))
         max_lines = int(sub_cfg.get("max_lines_per_block", 2))
+        pause_gap = float(sub_cfg.get("pause_gap_seconds", 0.45))
+        no_speech_th = float(sub_cfg.get("no_speech_threshold", 0.60))
+        logprob_th = float(sub_cfg.get("logprob_threshold", -1.10))
 
         for clip in candidates:
             if approved_count >= max_approved:
@@ -417,6 +420,9 @@ def main() -> None:
                             max_chars_per_line=max_chars,
                             max_lines_per_block=max_lines,
                             cpu_threads=whisper_threads,
+                            pause_gap_seconds=pause_gap,
+                            no_speech_threshold=no_speech_th,
+                            logprob_threshold=logprob_th,
                         )
                         if srt_ok:
                             created_srt = srt_filename
