@@ -1,8 +1,11 @@
 import os
+import re
 import subprocess
 from faster_whisper import WhisperModel
 
 _MODEL_CACHE: dict[tuple[str, str, str, int], WhisperModel] = {}
+
+_NOISE_ONLY_RE = re.compile(r"^[\[\(\*♪♫\s\-–—.,!?…]+[\]\)\*♪♫\s\-–—.,!?…]*$")
 
 
 def _get_model(
@@ -32,49 +35,102 @@ def _format_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
-def _format_caption_lines(
-    text: str, max_chars_per_line: int = 28, max_lines: int = 2
-) -> list[str]:
-    """Breaks speech into short, social-caption-style chunks."""
-    words = [w.strip() for w in (text or "").strip().split() if w.strip()]
-    if not words:
-        return []
+def _is_valid_speech_text(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if _NOISE_ONLY_RE.match(cleaned):
+        return False
+    lower = cleaned.lower()
+    if lower in {"music", "applause", "laughter", "cheering", "sigh", "inaudible"}:
+        return False
+    return any(ch.isalnum() for ch in cleaned)
 
-    max_chunk_chars = max(12, int(max_chars_per_line) * max(1, int(max_lines)))
-    chunks: list[str] = []
-    cur_words: list[str] = []
 
-    for word in words:
-        trial = " ".join(cur_words + [word])
-        if len(trial) <= max_chunk_chars or not cur_words:
-            cur_words.append(word)
+def _wrap_caption_block(
+    words: list[str], max_chars_per_line: int = 26, max_lines: int = 2
+) -> str:
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        candidate = f"{cur} {w}".strip()
+        if len(candidate) <= max_chars_per_line:
+            cur = candidate
         else:
-            chunks.append(" ".join(cur_words))
-            cur_words = [word]
+            if cur:
+                lines.append(cur)
+            cur = w
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return "\n".join(lines).strip()
 
-    if cur_words:
-        chunks.append(" ".join(cur_words))
 
-    rendered: list[str] = []
-    for chunk in chunks:
-        lines: list[str] = []
-        line = ""
-        for w in chunk.split():
-            candidate = f"{line} {w}".strip()
-            if len(candidate) <= max_chars_per_line:
-                line = candidate
-            else:
-                if line:
-                    lines.append(line)
-                line = w
-                if len(lines) >= max_lines:
-                    break
-        if line and len(lines) < max_lines:
-            lines.append(line)
-        if lines:
-            rendered.append("\n".join(lines))
+def _split_word_events(
+    word_items: list[tuple[float, float, str]],
+    max_chars_per_line: int = 26,
+    max_lines: int = 2,
+    pause_gap_seconds: float = 0.45,
+) -> list[tuple[float, float, str]]:
+    """Groups word timestamps into short captions, breaking cleanly on pauses."""
+    max_block_chars = max(12, int(max_chars_per_line) * max(1, int(max_lines)))
+    captions: list[tuple[float, float, str]] = []
 
-    return rendered
+    cur_tokens: list[str] = []
+    cur_start: float | None = None
+    cur_end: float | None = None
+
+    for w_start, w_end, token in word_items:
+        token = token.strip()
+        if not _is_valid_speech_text(token):
+            continue
+
+        if cur_start is None:
+            cur_start = w_start
+            cur_end = max(w_end, w_start + 0.15)
+            cur_tokens = [token]
+            continue
+
+        prev_end = cur_end if cur_end is not None else w_start
+        gap = max(0.0, w_start - prev_end)
+        prev_word = cur_tokens[-1] if cur_tokens else ""
+        sentence_end = prev_word.endswith((".", "?", "!"))
+        trial_text = " ".join(cur_tokens + [token])
+
+        should_split = (
+            gap >= pause_gap_seconds
+            or sentence_end
+            or len(trial_text) > max_block_chars
+            or len(cur_tokens) >= 8
+        )
+
+        if should_split:
+            wrapped = _wrap_caption_block(
+                cur_tokens,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+            )
+            if wrapped:
+                captions.append((cur_start, max(prev_end, cur_start + 0.35), wrapped))
+            cur_start = w_start
+            cur_end = max(w_end, w_start + 0.15)
+            cur_tokens = [token]
+        else:
+            cur_tokens.append(token)
+            cur_end = max(prev_end, w_end, w_start + 0.12)
+
+    if cur_tokens and cur_start is not None:
+        wrapped = _wrap_caption_block(
+            cur_tokens,
+            max_chars_per_line=max_chars_per_line,
+            max_lines=max_lines,
+        )
+        if wrapped:
+            final_end = max(cur_end or (cur_start + 0.4), cur_start + 0.4)
+            captions.append((cur_start, final_end, wrapped))
+
+    return captions
 
 
 def generate_srt_for_clip(
@@ -85,16 +141,19 @@ def generate_srt_for_clip(
     compute_type: str = "int8",
     beam_size: int = 1,
     initial_prompt: str | None = None,
-    max_chars_per_line: int = 28,
+    max_chars_per_line: int = 26,
     max_lines_per_block: int = 2,
     cpu_threads: int = 2,
+    pause_gap_seconds: float = 0.45,
+    no_speech_threshold: float = 0.60,
+    logprob_threshold: float = -1.10,
 ) -> bool:
     if not os.path.exists(video_path):
         return False
 
     wav_path = f"{video_path}.srt_audio.wav"
     try:
-        print("  [*] Extracting audio for caption SRT...", flush=True)
+        print("  [*] Extracting mono speech audio for caption SRT...", flush=True)
         ff_cmd = [
             "ffmpeg",
             "-y",
@@ -117,13 +176,13 @@ def generate_srt_for_clip(
             return False
 
         model = _get_model(model_size, device, compute_type, cpu_threads=cpu_threads)
-        print("  [*] Generating caption-style SRT from speech...", flush=True)
+        print("  [*] Transcribing speech with word & pause boundaries...", flush=True)
         segments, _ = model.transcribe(
             wav_path,
             beam_size=max(1, int(beam_size)),
             vad_filter=True,
             condition_on_previous_text=False,
-            word_timestamps=False,
+            word_timestamps=True,
             initial_prompt=initial_prompt,
         )
 
@@ -131,42 +190,58 @@ def generate_srt_for_clip(
         idx = 1
 
         for seg in segments:
-            if getattr(seg, "no_speech_prob", 0.0) > 0.75:
-                continue
-            spoken = (getattr(seg, "text", "") or "").strip()
-            if not spoken:
-                continue
-
-            caption_chunks = _format_caption_lines(
-                spoken,
-                max_chars_per_line=max_chars_per_line,
-                max_lines=max_lines_per_block,
-            )
-            if not caption_chunks:
+            no_speech_prob = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+            if no_speech_prob > no_speech_threshold or avg_logprob < logprob_threshold:
                 continue
 
-            seg_start = float(getattr(seg, "start", 0.0) or 0.0)
-            seg_end = max(float(getattr(seg, "end", seg_start + 0.6) or (seg_start + 0.6)), seg_start + 0.6)
-            step = (seg_end - seg_start) / len(caption_chunks)
+            seg_text = (getattr(seg, "text", "") or "").strip()
+            if not _is_valid_speech_text(seg_text):
+                continue
 
-            for c_idx, caption_text in enumerate(caption_chunks):
-                c_start = seg_start + (c_idx * step)
-                c_end = max(c_start + 0.45, seg_start + ((c_idx + 1) * step))
+            raw_words = getattr(seg, "words", None) or []
+            word_events: list[tuple[float, float, str]] = []
+            for w in raw_words:
+                token = (getattr(w, "word", "") or "").strip()
+                if not _is_valid_speech_text(token):
+                    continue
+                w_start = float(getattr(w, "start", 0.0) or 0.0)
+                w_end = float(getattr(w, "end", w_start + 0.15) or (w_start + 0.15))
+                word_events.append((w_start, w_end, token))
+
+            if word_events:
+                chunks = _split_word_events(
+                    word_items=word_events,
+                    max_chars_per_line=max_chars_per_line,
+                    max_lines=max_lines_per_block,
+                    pause_gap_seconds=pause_gap_seconds,
+                )
+            else:
+                wrapped = _wrap_caption_block(
+                    seg_text.split(),
+                    max_chars_per_line=max_chars_per_line,
+                    max_lines=max_lines_per_block,
+                )
+                s_start = float(getattr(seg, "start", 0.0) or 0.0)
+                s_end = max(float(getattr(seg, "end", s_start + 0.5) or (s_start + 0.5)), s_start + 0.5)
+                chunks = [(s_start, s_end, wrapped)] if wrapped else []
+
+            for c_start, c_end, caption_text in chunks:
                 srt_entries.append(
                     f"{idx}\n{_format_srt_timestamp(c_start)} --> {_format_srt_timestamp(c_end)}\n{caption_text}\n"
                 )
                 idx += 1
 
         if not srt_entries:
-            print("  [*] No speech captions detected, skipping SRT.", flush=True)
+            print("  [*] No clear speech detected, skipping SRT.", flush=True)
             return False
 
         os.makedirs(os.path.dirname(srt_path), exist_ok=True)
         with open(srt_path, "w", encoding="utf-8") as f:
             f.write("\n".join(srt_entries))
 
-        ok = os.path.exists(srt_path) and os.getsize(srt_path) > 0
-        print(f"  [*] Caption SRT {'saved' if ok else 'empty'}.", flush=True)
+        ok = os.path.exists(srt_path) and os.path.getsize(srt_path) > 0
+        print(f"  [*] Caption SRT saved ({idx - 1} caption blocks).", flush=True)
         return ok
     except Exception as exc:
         print(f"  [!] Skipping SRT ({type(exc).__name__}).", flush=True)
