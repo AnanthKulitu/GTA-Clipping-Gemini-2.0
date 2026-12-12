@@ -75,6 +75,9 @@ subtitles:
   compute_type: "int8"
   beam_size: 1
   cpu_threads: 2
+  pause_gap_seconds: 0.45
+  no_speech_threshold: 0.60
+  logprob_threshold: -1.10
   initial_prompt: "Gaming stream spoken captions. GTA 6, GTA 5, Minecraft, clutch, no way, let's go, bro, crazy, police."
-  max_chars_per_line: 28
+  max_chars_per_line: 26
   max_lines_per_block: 2
