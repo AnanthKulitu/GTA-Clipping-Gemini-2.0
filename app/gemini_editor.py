@@ -10,6 +10,7 @@ class ClipVerdict(BaseModel):
     detected_game: str
     confidence: float = Field(ge=0.0, le=10.0)
     hook_strength: float = Field(ge=0.0, le=10.0)
+    action_density: float = Field(ge=0.0, le=10.0)
     category: str
     keep: bool
     reason: str
@@ -64,42 +65,46 @@ def evaluate_clip_with_gemini(
     view_count: int,
     duration_seconds: float,
     model_name: str = "gemini-2.5-flash",
-    min_confidence: float = 7.8,
-    min_hook_strength: float = 7.2,
+    min_confidence: float = 8.2,
+    min_hook_strength: float = 7.8,
+    min_action_density: float = 7.2,
     sample_frames: int = 6,
     gaming_only: bool = True,
+    require_known_game: bool = True,
 ) -> tuple[bool, float, str, str]:
     """Returns (keep, score, reason, detected_game)."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        print("  [!] GEMINI_API_KEY is empty; passing clip by default.", flush=True)
-        return True, float(min_confidence), "missing_gemini_api_key_pass", game_name
+        return False, 0.0, "missing_gemini_api_key_strict_reject", game_name or "Unknown Game"
 
     frames = extract_sample_frames(video_path, num_frames=sample_frames)
     if not frames:
-        return False, 0.0, "unreadable_frames", game_name
+        return False, 0.0, "unreadable_frames", game_name or "Unknown Game"
 
     gaming_rule = (
-        "STRICT GAMING RULE: Set is_gaming=true ONLY when active video game gameplay is clearly visible "
-        "(e.g. GTA 6, GTA 5, Minecraft, Red Dead Redemption, VALORANT, Fortnite, Call of Duty, etc.). "
-        "Just Chatting, IRL, webcam talking, music, sports, menus, or static screens MUST have is_gaming=false and keep=false.\n"
+        "STRICT GAMING-ONLY ENFORCEMENT:\n"
+        "- Set is_gaming=true ONLY if active video game gameplay is clearly visible across the frames "
+        "(e.g., GTA 6, GTA 5, GTA 4, Minecraft, Red Dead Redemption, VALORANT, Fortnite, Call of Duty, etc.).\n"
+        "- Any Just Chatting, IRL, webcam-only reaction/talking, music, sports, mobile/web browsing, "
+        "loading screens, lobbies, menus, or non-gaming content MUST have is_gaming=false and keep=false.\n"
+        "- Put the exact game title in detected_game. If it is not a clear video game, set detected_game='Non-Gaming'.\n"
         if gaming_only
         else ""
     )
 
     prompt = (
-        f"You are a ruthless highlight-reel gaming producer. Reject anything dull or average.\n"
+        f"You are an ultra-selective gaming highlight curator. Quality matters far more than quantity.\n"
         f"{gaming_rule}"
         f"Creator: {creator_name} | Stream Name: '{stream_name}' | Metadata Game: '{game_name or 'unknown'}' | "
         f"Views: {view_count} | Duration: {duration_seconds:.1f}s\n"
-        f"Examine these {len(frames)} sequential frames.\n"
-        f"Identify the exact game title in detected_game (or 'Non-Gaming' if not a game).\n"
-        f"Keep ONLY high-energy highlights: clutches, insane plays, chaotic chases/fights, big fails, "
-        f"major surprises, or peak comedic reactions.\n"
-        f"Reject boring clips: slow movement, routine driving/walking, sitting in lobbies/menus/chatting, "
-        f"or low-stakes filler.\n"
+        f"Inspect these {len(frames)} sequential frames.\n"
+        f"Score confidence (0-10), hook_strength (0-10), and action_density (0-10).\n"
+        f"ONLY approve clips with genuine high-energy payoff: clutches, insane outplays, chaotic chases/combats, "
+        f"big fails/punishments, dramatic twists, or explosive reactions tied to gameplay.\n"
+        f"REJECT boring clips: slow walking/driving, sitting in menus/inventories/maps, standing around, "
+        f"long talk/banter without action, or filler.\n"
         f"Set keep=true ONLY if is_gaming=true (when gaming_only=true), confidence >= {min_confidence}, "
-        f"and hook_strength >= {min_hook_strength}."
+        f"hook_strength >= {min_hook_strength}, and action_density >= {min_action_density}."
     )
 
     contents: list = [prompt] + [
@@ -115,34 +120,44 @@ def evaluate_clip_with_gemini(
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=ClipVerdict,
-                temperature=0.1,
+                temperature=0.05,
             ),
         )
         verdict = response.parsed
         if isinstance(verdict, ClipVerdict):
             score = float(verdict.confidence)
             hook = float(verdict.hook_strength)
+            action = float(verdict.action_density)
+            raw_detected = (verdict.detected_game or "").strip()
             resolved_game = (
                 game_name
-                or (verdict.detected_game or "").strip()
+                or (raw_detected if raw_detected.lower() not in {"", "unknown", "none", "n/a"} else "")
                 or "Unknown Game"
             )
-            gaming_ok = (not gaming_only) or bool(verdict.is_gaming)
+
+            gaming_ok = True
+            if gaming_only:
+                gaming_ok = bool(verdict.is_gaming) and (
+                    raw_detected.lower() not in {"non-gaming", "non gaming", "irl", "just chatting"}
+                )
+                if require_known_game and resolved_game == "Unknown Game":
+                    gaming_ok = False
+
             keep = (
                 gaming_ok
                 and bool(verdict.keep)
                 and score >= float(min_confidence)
                 and hook >= float(min_hook_strength)
+                and action >= float(min_action_density)
             )
             reason = (
                 f"game={resolved_game} | gaming={verdict.is_gaming} | {verdict.category} "
-                f"(conf={score:.1f}, hook={hook:.1f}): {verdict.reason}"
+                f"(conf={score:.1f}, hook={hook:.1f}, action={action:.1f}): {verdict.reason}"
             ).strip(": ")
             return keep, score, reason, resolved_game
 
-        print("  [!] Gemini returned unstructured response; passing clip.", flush=True)
-        return True, float(min_confidence), "gemini_unstructured_pass", game_name or "Unknown Game"
+        return False, 0.0, "gemini_unstructured_reject", game_name or "Unknown Game"
     except Exception as exc:
         err_msg = str(exc).replace("\n", " ")[:220]
         print(f"  [!] Gemini {type(exc).__name__}: {err_msg}", flush=True)
-        return True, float(min_confidence), f"gemini_error_pass ({type(exc).__name__})", game_name or "Unknown Game"
+        return False, 0.0, f"gemini_error_reject ({type(exc).__name__})", game_name or "Unknown Game"
