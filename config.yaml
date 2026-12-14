@@ -20,6 +20,7 @@ direct_clip_urls: []
 
 gaming_filter:
   enabled: true
+  require_known_game: true
   keywords:
     - gta 6
     - gta vi
@@ -28,7 +29,6 @@ gaming_filter:
     - gta 5
     - gta v
     - grand theft auto 5
-    - gta 4
     - minecraft
     - red dead
     - rdr2
@@ -41,32 +41,27 @@ gaming_filter:
     - lol
     - counter-strike
     - cs2
-    - elden ring
     - roblox
-    - gameplay
-    - speedrun
-    - clutch
-    - boss fight
 
 discovery:
   clip_range: "last_day"
-  clips_checked_per_streamer: 8
-  min_clip_views: 500
-  max_approved_clips_per_run: 5
-  max_clip_seconds: 180
-  source_window_seconds: 45
+  clips_checked_per_streamer: 12
+  min_clip_views: 800
+  max_approved_clips_per_run: 2
+  max_clip_seconds: 120
+  source_window_seconds: 40
 
 download:
   format: "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b"
-  video_crf: 21
+  video_crf: 20
   audio_bitrate: "192k"
 
 detector:
   gemini_enabled: true
   gemini_model: "gemini-2.5-flash"
-  gemini_min_confidence: 7.2
-  min_hook_strength: 6.5
-  sample_frames: 5
+  gemini_min_confidence: 8.2
+  min_hook_strength: 7.8
+  sample_frames: 6
 
 subtitles:
   enabled: true
