@@ -27,6 +27,7 @@ NON_GAMING_CATEGORIES = {
     "talk shows & podcasts",
     "art",
     "asmr",
+    "non-gaming",
 }
 
 
@@ -239,6 +240,7 @@ def main() -> None:
 
     game_cfg = cfg.get("gaming_filter", {})
     gaming_only = bool(game_cfg.get("enabled", True))
+    require_known_game = bool(game_cfg.get("require_known_game", True))
 
     disc = cfg.get("discovery", {})
     dl_cfg = cfg.get("download", {})
@@ -246,12 +248,12 @@ def main() -> None:
     sub_cfg = cfg.get("subtitles", {})
 
     clip_range = str(disc.get("clip_range", "last_day"))
-    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 10))
-    min_clip_views = int(disc.get("min_clip_views", 300))
-    max_approved = int(disc.get("max_approved_clips_per_run", 5))
-    max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 180))))
+    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 12))
+    min_clip_views = int(disc.get("min_clip_views", 800))
+    max_approved = int(disc.get("max_approved_clips_per_run", 2))
+    max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 120))))
     source_window_seconds = min(
-        max_clip_seconds, max(10, int(disc.get("source_window_seconds", 45)))
+        max_clip_seconds, max(10, int(disc.get("source_window_seconds", 40)))
     )
 
     db = StateDB(DB_PATH)
@@ -270,7 +272,7 @@ def main() -> None:
             except Exception:
                 continue
 
-        print(f"Scanning {len(streamers)} streamers...", flush=True)
+        print(f"Scanning {len(streamers)} streamers (quality-first mode)...", flush=True)
         for streamer in streamers:
             try:
                 clips = fetch_streamer_clips_no_key(
@@ -301,13 +303,14 @@ def main() -> None:
                 "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b",
             )
         )
-        video_crf = int(dl_cfg.get("video_crf", 21))
+        video_crf = int(dl_cfg.get("video_crf", 20))
         audio_bitrate = str(dl_cfg.get("audio_bitrate", "192k"))
 
         gemini_enabled = bool(det_cfg.get("gemini_enabled", True))
         gemini_model = str(det_cfg.get("gemini_model", "gemini-2.5-flash"))
-        min_confidence = float(det_cfg.get("gemini_min_confidence", 7.8))
-        min_hook = float(det_cfg.get("min_hook_strength", 7.2))
+        min_confidence = float(det_cfg.get("gemini_min_confidence", 8.2))
+        min_hook = float(det_cfg.get("min_hook_strength", 7.8))
+        min_action = float(det_cfg.get("min_action_density", 7.2))
         sample_frames = int(det_cfg.get("sample_frames", 6))
 
         srt_enabled = bool(sub_cfg.get("enabled", True))
@@ -400,11 +403,14 @@ def main() -> None:
                         model_name=gemini_model,
                         min_confidence=min_confidence,
                         min_hook_strength=min_hook,
+                        min_action_density=min_action,
                         sample_frames=sample_frames,
                         gaming_only=gaming_only,
+                        require_known_game=require_known_game,
                     )
                 else:
-                    keep, score, reason = True, 10.0, "gemini_disabled"
+                    keep = (not gaming_only) or (resolved_game != "Unknown Game")
+                    score, reason = (10.0, "gemini_disabled") if keep else (0.0, "unknown_game_rejected")
 
                 if keep:
                     created_srt = None
@@ -490,7 +496,7 @@ def main() -> None:
 
         write_metadata_json(approved_metadata)
         print(
-            f"Done. Approved {approved_count} gaming stream clips + caption SRTs + clips_metadata.json.",
+            f"Done. Approved {approved_count} high-quality gaming stream clips + caption SRTs + clips_metadata.json.",
             flush=True,
         )
     finally:
