@@ -1,6 +1,5 @@
 streamers:
   - kai_cenat
-  - xqc
   - jynxzi
   - caseoh_
   - ishowspeed
@@ -29,6 +28,7 @@ gaming_filter:
     - gta 5
     - gta v
     - grand theft auto 5
+    - gta 4
     - minecraft
     - red dead
     - rdr2
@@ -41,13 +41,14 @@ gaming_filter:
     - lol
     - counter-strike
     - cs2
+    - elden ring
     - roblox
 
 discovery:
   clip_range: "last_day"
   clips_checked_per_streamer: 12
-  min_clip_views: 800
-  max_approved_clips_per_run: 2
+  min_clip_views: 500
+  max_approved_clips_per_run: 3
   max_clip_seconds: 120
   source_window_seconds: 40
 
@@ -59,8 +60,8 @@ download:
 detector:
   gemini_enabled: true
   gemini_model: "gemini-3.5-flash-lite"
-  gemini_min_confidence: 8.2
-  min_hook_strength: 7.8
+  gemini_min_confidence: 7.5
+  min_hook_strength: 6.8
   sample_frames: 6
 
 subtitles:
