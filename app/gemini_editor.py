@@ -64,7 +64,7 @@ def evaluate_clip_with_gemini(
     game_name: str,
     view_count: int,
     duration_seconds: float,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = "gemini-3.5-flash-lite",
     min_confidence: float = 8.2,
     min_hook_strength: float = 7.8,
     min_action_density: float = 7.2,
