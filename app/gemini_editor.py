@@ -65,9 +65,9 @@ def evaluate_clip_with_gemini(
     view_count: int,
     duration_seconds: float,
     model_name: str = "gemini-3.5-flash-lite",
-    min_confidence: float = 8.2,
-    min_hook_strength: float = 7.8,
-    min_action_density: float = 7.2,
+    min_confidence: float = 7.5,
+    min_hook_strength: float = 6.8,
+    min_action_density: float = 6.2,
     sample_frames: int = 6,
     gaming_only: bool = True,
     require_known_game: bool = True,
@@ -84,7 +84,8 @@ def evaluate_clip_with_gemini(
     gaming_rule = (
         "STRICT GAMING-ONLY ENFORCEMENT:\n"
         "- Set is_gaming=true ONLY if active video game gameplay is clearly visible across the frames "
-        "(e.g., GTA 6, GTA 5, GTA 4, Minecraft, Red Dead Redemption, VALORANT, Fortnite, Call of Duty, etc.).\n"
+        "(e.g., GTA 6, GTA 5, GTA 4, Minecraft, Red Dead Redemption, VALORANT, Fortnite, Call of Duty, "
+        "World of Warcraft, Resident Evil, etc.).\n"
         "- Any Just Chatting, IRL, webcam-only reaction/talking, music, sports, mobile/web browsing, "
         "loading screens, lobbies, menus, or non-gaming content MUST have is_gaming=false and keep=false.\n"
         "- Put the exact game title in detected_game. If it is not a clear video game, set detected_game='Non-Gaming'.\n"
@@ -93,17 +94,17 @@ def evaluate_clip_with_gemini(
     )
 
     prompt = (
-        f"You are an ultra-selective gaming highlight curator. Quality matters far more than quantity.\n"
+        f"You are a selective gaming highlight curator. Prioritize entertaining, high-energy moments.\n"
         f"{gaming_rule}"
         f"Creator: {creator_name} | Stream Name: '{stream_name}' | Metadata Game: '{game_name or 'unknown'}' | "
         f"Views: {view_count} | Duration: {duration_seconds:.1f}s\n"
         f"Inspect these {len(frames)} sequential frames.\n"
         f"Score confidence (0-10), hook_strength (0-10), and action_density (0-10).\n"
-        f"ONLY approve clips with genuine high-energy payoff: clutches, insane outplays, chaotic chases/combats, "
-        f"big fails/punishments, dramatic twists, or explosive reactions tied to gameplay.\n"
-        f"REJECT boring clips: slow walking/driving, sitting in menus/inventories/maps, standing around, "
-        f"long talk/banter without action, or filler.\n"
-        f"Set keep=true ONLY if is_gaming=true (when gaming_only=true), confidence >= {min_confidence}, "
+        f"Approve entertaining, high-energy gaming clips: clutches, outplays, chaotic fights/chases, "
+        f"funny wipes/fails, major surprises, or strong streamer reactions during gameplay.\n"
+        f"Reject genuinely dull clips: slow walking/travel with no action, sitting in menus/lobbies/chatting, "
+        f"or dead air.\n"
+        f"Set keep=true when is_gaming=true (if gaming_only=true), confidence >= {min_confidence}, "
         f"hook_strength >= {min_hook_strength}, and action_density >= {min_action_density}."
     )
 
@@ -120,7 +121,7 @@ def evaluate_clip_with_gemini(
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=ClipVerdict,
-                temperature=0.05,
+                temperature=0.1,
             ),
         )
         verdict = response.parsed
@@ -143,12 +144,16 @@ def evaluate_clip_with_gemini(
                 if require_known_game and resolved_game == "Unknown Game":
                     gaming_ok = False
 
+            strong_standout = (
+                hook >= float(min_hook_strength) + 0.7
+                and action >= float(min_action_density) + 0.8
+            )
             keep = (
                 gaming_ok
-                and bool(verdict.keep)
                 and score >= float(min_confidence)
                 and hook >= float(min_hook_strength)
                 and action >= float(min_action_density)
+                and (bool(verdict.keep) or strong_standout)
             )
             reason = (
                 f"game={resolved_game} | gaming={verdict.is_gaming} | {verdict.category} "
