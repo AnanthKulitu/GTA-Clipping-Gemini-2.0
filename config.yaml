@@ -58,7 +58,7 @@ download:
 
 detector:
   gemini_enabled: true
-  gemini_model: "gemini-2.5-flash"
+  gemini_model: "gemini-3.5-flash-lite"
   gemini_min_confidence: 8.2
   min_hook_strength: 7.8
   sample_frames: 6
