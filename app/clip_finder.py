@@ -51,7 +51,7 @@ def _format_hms(seconds: float) -> str:
 
 
 def resolve_source_stream_info(clip_url: str, fallback_streamer: str = "") -> dict[str, Any]:
-    """Extracts creator name, original stream/VOD link, timestamp offset, and game info."""
+    """Extracts broadcaster name, original stream/VOD link, timestamp offset, and game info."""
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -89,17 +89,25 @@ def resolve_source_stream_info(clip_url: str, fallback_streamer: str = "") -> di
             except (TypeError, ValueError):
                 pass
 
-    creator_name = str(
-        info.get("uploader")
-        or info.get("channel")
+    # Prioritize broadcaster (channel / creator / fallback_streamer) over clip uploader
+    broadcaster = str(
+        info.get("channel")
         or info.get("creator")
-        or info.get("uploader_id")
         or fallback_streamer
+        or info.get("uploader_id")
+        or info.get("uploader")
         or ""
     ).strip()
 
+    channel_slug = str(
+        info.get("channel_id")
+        or fallback_streamer
+        or broadcaster
+        or ""
+    ).strip().lower().lstrip("@")
+
     stream_link = vod_url or (
-        f"https://www.twitch.tv/{creator_name.lower()}" if creator_name else None
+        f"https://www.twitch.tv/{channel_slug}" if channel_slug else None
     )
 
     stream_name = str(
@@ -117,7 +125,7 @@ def resolve_source_stream_info(clip_url: str, fallback_streamer: str = "") -> di
     ).strip()
 
     return {
-        "creator_name": creator_name or "unknown_creator",
+        "creator_name": broadcaster or "unknown_creator",
         "stream_name": stream_name,
         "stream_link": stream_link,
         "game_name": game_name,
@@ -169,10 +177,11 @@ def fetch_streamer_clips_no_key(
                 except (TypeError, ValueError):
                     views = 0
 
+                # Use the streamer slug / channel rather than the clip uploader
                 creator = str(
-                    entry.get("uploader")
-                    or entry.get("channel")
+                    entry.get("channel")
                     or streamer.strip()
+                    or entry.get("uploader")
                 ).strip()
                 stream_title = str(
                     entry.get("stream_title") or entry.get("title") or "untitled_stream"
