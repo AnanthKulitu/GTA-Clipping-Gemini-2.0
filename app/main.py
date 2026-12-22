@@ -31,6 +31,15 @@ NON_GAMING_CATEGORIES = {
 }
 
 
+def get_run_metadata() -> tuple[str, int | None, str | None]:
+    raw_num = os.getenv("GITHUB_RUN_NUMBER", "").strip()
+    run_id = os.getenv("GITHUB_RUN_ID", "").strip() or None
+    if raw_num.isdigit():
+        num = int(raw_num)
+        return f"Clipper Run #{num}", num, run_id
+    return "Local Run", None, run_id
+
+
 def sanitize(text: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (text or "").strip()).strip("_")
     return cleaned[:50] if cleaned else "clip"
@@ -219,6 +228,8 @@ def write_metadata_json(records: list[dict]) -> None:
 
 def main() -> None:
     os.makedirs(CLIPS_DIR, exist_ok=True)
+    clipper_run_label, run_number, run_id = get_run_metadata()
+    print(f"Starting {clipper_run_label}...", flush=True)
 
     try:
         with open("config.yaml", "r", encoding="utf-8") as f:
@@ -249,8 +260,9 @@ def main() -> None:
 
     clip_range = str(disc.get("clip_range", "last_day"))
     clips_per_streamer = int(disc.get("clips_checked_per_streamer", 12))
-    min_clip_views = int(disc.get("min_clip_views", 800))
-    max_approved = int(disc.get("max_approved_clips_per_run", 2))
+    min_clip_views = int(disc.get("min_clip_views", 300))
+    min_clips_target = max(1, int(disc.get("min_clips_per_run", 7)))
+    max_approved = max(min_clips_target, int(disc.get("max_approved_clips_per_run", 10)))
     max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 120))))
     source_window_seconds = min(
         max_clip_seconds, max(10, int(disc.get("source_window_seconds", 40)))
@@ -258,6 +270,8 @@ def main() -> None:
 
     db = StateDB(DB_PATH)
     approved_metadata: list[dict] = []
+    # Holds gaming-verified fallback candidates in case strict pass < min_clips_target
+    fallback_pool: list[dict] = []
 
     try:
         candidates: list[dict] = []
@@ -272,7 +286,7 @@ def main() -> None:
             except Exception:
                 continue
 
-        print(f"Scanning {len(streamers)} streamers (quality-first mode)...", flush=True)
+        print(f"Scanning {len(streamers)} streamers (target min {min_clips_target} clips)...", flush=True)
         for streamer in streamers:
             try:
                 clips = fetch_streamer_clips_no_key(
@@ -307,10 +321,10 @@ def main() -> None:
         audio_bitrate = str(dl_cfg.get("audio_bitrate", "192k"))
 
         gemini_enabled = bool(det_cfg.get("gemini_enabled", True))
-        gemini_model = str(det_cfg.get("gemini_model", "gemini-2.5-flash"))
-        min_confidence = float(det_cfg.get("gemini_min_confidence", 8.2))
-        min_hook = float(det_cfg.get("min_hook_strength", 7.8))
-        min_action = float(det_cfg.get("min_action_density", 7.2))
+        gemini_model = str(det_cfg.get("gemini_model", "gemini-3.5-flash-lite"))
+        min_confidence = float(det_cfg.get("gemini_min_confidence", 7.5))
+        min_hook = float(det_cfg.get("min_hook_strength", 6.8))
+        min_action = float(det_cfg.get("min_action_density", 6.2))
         sample_frames = int(det_cfg.get("sample_frames", 6))
 
         srt_enabled = bool(sub_cfg.get("enabled", True))
@@ -326,6 +340,82 @@ def main() -> None:
         no_speech_th = float(sub_cfg.get("no_speech_threshold", 0.60))
         logprob_th = float(sub_cfg.get("logprob_threshold", -1.10))
 
+        def finalize_approved_clip(entry: dict, approval_tier: str) -> bool:
+            nonlocal approved_count
+            out_path = entry["out_path"]
+            srt_path = entry["srt_path"]
+            srt_filename = entry["srt_filename"]
+
+            if not os.path.exists(out_path):
+                return False
+
+            created_srt = None
+            if srt_enabled:
+                srt_ok = generate_srt_for_clip(
+                    video_path=out_path,
+                    srt_path=srt_path,
+                    model_size=whisper_model,
+                    device=whisper_device,
+                    compute_type=whisper_compute,
+                    beam_size=whisper_beam_size,
+                    initial_prompt=whisper_prompt,
+                    max_chars_per_line=max_chars,
+                    max_lines_per_block=max_lines,
+                    cpu_threads=whisper_threads,
+                    pause_gap_seconds=pause_gap,
+                    no_speech_threshold=no_speech_th,
+                    logprob_threshold=logprob_th,
+                )
+                if srt_ok:
+                    created_srt = srt_filename
+
+            selected_at = datetime.now(timezone.utc).isoformat()
+            approved_count += 1
+            db.mark_clip(
+                entry["clip_id"],
+                entry["creator_name"],
+                entry["stream_name"],
+                entry["views"],
+                approval_tier,
+                entry["score"],
+            )
+            approved_metadata.append(
+                {
+                    "clipper_run": clipper_run_label,
+                    "run_number": run_number,
+                    "run_id": run_id,
+                    "approval_tier": approval_tier,
+                    "clip_id": entry["clip_id"],
+                    "clip_file": entry["filename"],
+                    "subtitle_file": created_srt,
+                    "creator_name": entry["creator_name"],
+                    "stream_name": entry["stream_name"],
+                    "stream_link": entry["stream_link"],
+                    "game_name": entry["resolved_game"],
+                    "source_type": entry["slice_status"],
+                    "selection_timestamp": selected_at,
+                    "vod_timestamp": {
+                        "vod_offset_seconds": entry["source_info"].get("vod_offset_seconds"),
+                        "vod_time_hms": entry["source_info"].get("vod_time_hms"),
+                    },
+                    "clip_window_seconds": {
+                        "start": 0.0,
+                        "end": round(entry["duration"], 2),
+                        "duration": round(entry["duration"], 2),
+                    },
+                    "view_count": entry["views"],
+                    "gemini_score": round(entry["score"], 2),
+                    "reason": entry["reason"],
+                }
+            )
+            print(
+                f"  [+] APPROVED ({approval_tier}) [{entry['resolved_game']}] "
+                f"({entry['duration']:.1f}s, score={entry['score']:.1f}): {entry['filename']}",
+                flush=True,
+            )
+            return True
+
+        # --- Pass 1: Strict quality-first selection ---
         for clip in candidates:
             if approved_count >= max_approved:
                 break
@@ -343,6 +433,8 @@ def main() -> None:
                 continue
 
             print(f"Checking [{creator_name}] -> '{stream_name}' ({views} views)", flush=True)
+            out_path = ""
+            srt_path = ""
 
             try:
                 source_info = resolve_source_stream_info(
@@ -412,76 +504,49 @@ def main() -> None:
                     keep = (not gaming_only) or (resolved_game != "Unknown Game")
                     score, reason = (10.0, "gemini_disabled") if keep else (0.0, "unknown_game_rejected")
 
-                if keep:
-                    created_srt = None
-                    if srt_enabled:
-                        srt_ok = generate_srt_for_clip(
-                            video_path=out_path,
-                            srt_path=srt_path,
-                            model_size=whisper_model,
-                            device=whisper_device,
-                            compute_type=whisper_compute,
-                            beam_size=whisper_beam_size,
-                            initial_prompt=whisper_prompt,
-                            max_chars_per_line=max_chars,
-                            max_lines_per_block=max_lines,
-                            cpu_threads=whisper_threads,
-                            pause_gap_seconds=pause_gap,
-                            no_speech_threshold=no_speech_th,
-                            logprob_threshold=logprob_th,
-                        )
-                        if srt_ok:
-                            created_srt = srt_filename
+                entry = {
+                    "clip_id": clip_id,
+                    "filename": filename,
+                    "out_path": out_path,
+                    "srt_filename": srt_filename,
+                    "srt_path": srt_path,
+                    "creator_name": creator_name,
+                    "stream_name": stream_name,
+                    "stream_link": stream_link,
+                    "resolved_game": resolved_game,
+                    "slice_status": slice_status,
+                    "source_info": source_info,
+                    "duration": duration,
+                    "views": views,
+                    "score": score,
+                    "reason": reason,
+                }
 
-                    selected_at = datetime.now(timezone.utc).isoformat()
-                    approved_count += 1
-                    db.mark_clip(
-                        clip_id, creator_name, stream_name, views, "approved", score
-                    )
-                    approved_metadata.append(
-                        {
-                            "clip_id": clip_id,
-                            "clip_file": filename,
-                            "subtitle_file": created_srt,
-                            "creator_name": creator_name,
-                            "stream_name": stream_name,
-                            "stream_link": stream_link,
-                            "game_name": resolved_game,
-                            "source_type": slice_status,
-                            "selection_timestamp": selected_at,
-                            "vod_timestamp": {
-                                "vod_offset_seconds": source_info.get("vod_offset_seconds"),
-                                "vod_time_hms": source_info.get("vod_time_hms"),
-                            },
-                            "clip_window_seconds": {
-                                "start": 0.0,
-                                "end": round(duration, 2),
-                                "duration": round(duration, 2),
-                            },
-                            "view_count": views,
-                            "gemini_score": round(score, 2),
-                            "reason": reason,
-                        }
-                    )
-                    print(
-                        f"  [+] APPROVED [{resolved_game}] ({duration:.1f}s, score={score:.1f}): {filename}",
-                        flush=True,
-                    )
+                if keep:
+                    finalize_approved_clip(entry, approval_tier="approved")
                 else:
-                    for p in (out_path, srt_path):
-                        if os.path.exists(p):
-                            try:
-                                os.remove(p)
-                            except Exception:
-                                pass
-                    db.mark_clip(
-                        clip_id, creator_name, stream_name, views, "rejected", score
-                    )
-                    print(f"  [-] REJECTED (score={score:.1f}): {reason}", flush=True)
+                    is_gaming_verified = "gaming=True" in reason and resolved_game != "Unknown Game"
+                    if is_gaming_verified and score >= 6.0:
+                        fallback_pool.append(entry)
+                        print(
+                            f"  [~] Held in gaming fallback pool (score={score:.1f}): {reason}",
+                            flush=True,
+                        )
+                    else:
+                        for p in (out_path, srt_path):
+                            if os.path.exists(p):
+                                try:
+                                    os.remove(p)
+                                except Exception:
+                                    pass
+                        db.mark_clip(
+                            clip_id, creator_name, stream_name, views, "rejected", score
+                        )
+                        print(f"  [-] REJECTED (score={score:.1f}): {reason}", flush=True)
 
             except Exception as exc:
                 for p in (out_path, srt_path):
-                    if os.path.exists(p):
+                    if p and os.path.exists(p):
                         try:
                             os.remove(p)
                         except Exception:
@@ -494,9 +559,53 @@ def main() -> None:
                 )
                 continue
 
+        # --- Pass 2: Fallback pool to reach min_clips_target (7) with best gaming clips ---
+        if approved_count < min_clips_target and fallback_pool:
+            needed = min_clips_target - approved_count
+            print(
+                f"[*] Strict pass got {approved_count}/{min_clips_target}. "
+                f"Promoting top {min(needed, len(fallback_pool))} gaming-verified fallback clips...",
+                flush=True,
+            )
+            fallback_pool.sort(key=lambda item: (item["score"], item["views"]), reverse=True)
+            for fb_entry in fallback_pool:
+                if approved_count < min_clips_target:
+                    finalize_approved_clip(fb_entry, approval_tier="approved_fallback")
+                else:
+                    for p in (fb_entry["out_path"], fb_entry["srt_path"]):
+                        if os.path.exists(p):
+                            try:
+                                os.remove(p)
+                            except Exception:
+                                pass
+                    db.mark_clip(
+                        fb_entry["clip_id"],
+                        fb_entry["creator_name"],
+                        fb_entry["stream_name"],
+                        fb_entry["views"],
+                        "rejected",
+                        fb_entry["score"],
+                    )
+        else:
+            for fb_entry in fallback_pool:
+                for p in (fb_entry["out_path"], fb_entry["srt_path"]):
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
+                db.mark_clip(
+                    fb_entry["clip_id"],
+                    fb_entry["creator_name"],
+                    fb_entry["stream_name"],
+                    fb_entry["views"],
+                    "rejected",
+                    fb_entry["score"],
+                )
+
         write_metadata_json(approved_metadata)
         print(
-            f"Done. Approved {approved_count} high-quality gaming stream clips + caption SRTs + clips_metadata.json.",
+            f"Done ({clipper_run_label}). Approved {approved_count} gaming stream clips + caption SRTs + clips_metadata.json.",
             flush=True,
         )
     finally:
