@@ -1,5 +1,7 @@
 streamers:
+  # --- Original Streamers (retained) ---
   - kai_cenat
+  - xqc
   - jynxzi
   - caseoh_
   - ishowspeed
@@ -14,6 +16,20 @@ streamers:
   - ninja
   - ludwig
   - clix
+  # --- Added GTA 6 & Gaming Streamers ---
+  - lacy
+  - stableronaldo
+  - ramee
+  - lordkebun
+  - kaysan
+  - shroud
+  - timthetatman
+  - moistcr1tikal
+  - fanum
+  - nickeh30
+  - ohnepixel
+  - illojuan
+  - jasontheween
 
 direct_clip_urls: []
 
@@ -43,12 +59,14 @@ gaming_filter:
     - cs2
     - elden ring
     - roblox
+    - rainbow six
 
 discovery:
   clip_range: "last_day"
   clips_checked_per_streamer: 12
-  min_clip_views: 500
-  max_approved_clips_per_run: 3
+  min_clip_views: 300
+  min_clips_per_run: 7
+  max_approved_clips_per_run: 10
   max_clip_seconds: 120
   source_window_seconds: 40
 
@@ -62,6 +80,7 @@ detector:
   gemini_model: "gemini-3.5-flash-lite"
   gemini_min_confidence: 7.5
   min_hook_strength: 6.8
+  min_action_density: 6.2
   sample_frames: 6
 
 subtitles:
