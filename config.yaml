@@ -63,12 +63,13 @@ gaming_filter:
 
 discovery:
   clip_range: "last_day"
-  clips_checked_per_streamer: 12
+  clips_checked_per_streamer: 8
   min_clip_views: 300
   min_clips_per_run: 7
   max_approved_clips_per_run: 10
   max_clip_seconds: 120
-  source_window_seconds: 40
+  source_window_seconds: 35
+  max_run_minutes: 25
 
 download:
   format: "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b"
@@ -82,6 +83,7 @@ detector:
   min_hook_strength: 6.8
   min_action_density: 6.2
   sample_frames: 6
+  max_retries: 3
 
 subtitles:
   enabled: true
