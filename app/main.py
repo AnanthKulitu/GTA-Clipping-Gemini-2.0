@@ -245,16 +245,8 @@ def main() -> None:
         print(f"[!] Failed reading config.yaml ({exc}), using defaults.", flush=True)
         cfg = {}
 
-    streamers = [
-        str(s).strip()
-        for s in (cfg.get("streamers") or [])
-        if s and str(s).strip()
-    ]
-    direct_urls = [
-        str(u).strip()
-        for u in (cfg.get("direct_clip_urls") or [])
-        if u and str(u).strip()
-    ]
+    streamers = [str(s).strip() for s in (cfg.get("streamers") or []) if s and str(s).strip()]
+    direct_urls = [str(u).strip() for u in (cfg.get("direct_clip_urls") or []) if u and str(u).strip()]
 
     game_cfg = cfg.get("gaming_filter", {})
     gaming_only = bool(game_cfg.get("enabled", True))
@@ -278,11 +270,11 @@ def main() -> None:
     min_clips_target = max(1, int(disc.get("min_clips_per_run", 7)))
     max_approved = max(min_clips_target, int(disc.get("max_approved_clips_per_run", 10)))
     max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 120))))
-    source_window_seconds = min(
-        max_clip_seconds, max(10, int(disc.get("source_window_seconds", 35)))
-    )
+    source_window_seconds = min(max_clip_seconds, max(10, int(disc.get("source_window_seconds", 35))))
 
     db = StateDB(DB_PATH)
+    print(f"[*] Loaded SQLite deduplication DB ({db.count_clips()} previously seen clips).", flush=True)
+
     approved_metadata: list[dict] = []
     fallback_pool: list[dict] = []
 
@@ -292,14 +284,14 @@ def main() -> None:
 
         for item in build_direct_clip_candidates(direct_urls):
             cid = str(item.get("id", ""))
-            if cid and cid not in seen_ids and not db.is_clip_processed(cid):
+            url = str(item.get("url", ""))
+            creator = str(item.get("creator_name", ""))
+            title = str(item.get("stream_name", ""))
+            if cid and cid not in seen_ids and not db.is_clip_processed(cid, url, creator, title):
                 seen_ids.add(cid)
                 candidates.append(item)
 
-        print(
-            f"Scanning {len(streamers)} streamers (budget={budget_minutes:.0f}m, target min {min_clips_target} clips)...",
-            flush=True,
-        )
+        print(f"Scanning {len(streamers)} streamers (budget={budget_minutes:.0f}m, target min {min_clips_target} clips)...", flush=True)
         for streamer in streamers:
             if not time_left():
                 print("[*] Approaching 25-min budget during discovery; stopping scan.", flush=True)
@@ -312,7 +304,10 @@ def main() -> None:
                 )
                 for clip in clips:
                     clip_id = str(clip.get("id", ""))
-                    if not clip_id or clip_id in seen_ids or db.is_clip_processed(clip_id):
+                    url = str(clip.get("url", ""))
+                    creator = str(clip.get("creator_name", ""))
+                    title = str(clip.get("stream_name", ""))
+                    if not clip_id or clip_id in seen_ids or db.is_clip_processed(clip_id, url, creator, title):
                         continue
                     views = int(clip.get("view_count", 0))
                     if views > 0 and views < min_clip_views:
@@ -327,12 +322,7 @@ def main() -> None:
         print(f"Found {len(candidates)} new candidate leads.", flush=True)
 
         approved_count = 0
-        fmt = str(
-            dl_cfg.get(
-                "format",
-                "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b",
-            )
-        )
+        fmt = str(dl_cfg.get("format", "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*+ba/b"))
         video_crf = int(dl_cfg.get("video_crf", 20))
         audio_bitrate = str(dl_cfg.get("audio_bitrate", "192k"))
 
@@ -395,6 +385,7 @@ def main() -> None:
                 entry["views"],
                 approval_tier,
                 entry["score"],
+                url=entry["url"],
             )
             approved_metadata.append(
                 {
@@ -432,7 +423,6 @@ def main() -> None:
             )
             return True
 
-        # --- Pass 1: Strict quality-first selection ---
         for clip in candidates:
             if approved_count >= max_approved or not time_left():
                 if not time_left():
@@ -456,9 +446,7 @@ def main() -> None:
             srt_path = ""
 
             try:
-                source_info = resolve_source_stream_info(
-                    url, fallback_streamer=creator_name
-                )
+                source_info = resolve_source_stream_info(url, fallback_streamer=creator_name)
                 if source_info.get("creator_name"):
                     creator_name = str(source_info["creator_name"])
                 if source_info.get("stream_name"):
@@ -467,16 +455,16 @@ def main() -> None:
                     game_name = str(source_info["game_name"])
                 stream_link = source_info.get("stream_link")
 
+                if db.is_clip_processed(clip_id, url, creator_name, stream_name):
+                    print(f"  [-] Already seen after metadata resolution; skipping {clip_id}.", flush=True)
+                    continue
+
                 if gaming_only and game_name.strip().lower() in NON_GAMING_CATEGORIES:
-                    db.mark_clip(
-                        clip_id, creator_name, stream_name, views, "skipped_non_gaming_category"
-                    )
+                    db.mark_clip(clip_id, creator_name, stream_name, views, "skipped_non_gaming_category", url=url)
                     print(f"  [-] Skipped: non-gaming category '{game_name}'.", flush=True)
                     continue
 
-                base_name = (
-                    f"{sanitize(creator_name)}_{views}views_{sanitize(stream_name)}_{sanitize(clip_id[:8])}"
-                )
+                base_name = f"{sanitize(creator_name)}_{views}views_{sanitize(stream_name)}_{sanitize(clip_id[:8])}"
                 filename = f"{base_name}.mp4"
                 out_path = os.path.join(CLIPS_DIR, filename)
                 srt_filename = f"{base_name}.srt"
@@ -494,7 +482,7 @@ def main() -> None:
                 )
                 if not ok:
                     remove_file_safe(out_path)
-                    db.mark_clip(clip_id, creator_name, stream_name, views, slice_status)
+                    db.mark_clip(clip_id, creator_name, stream_name, views, slice_status, url=url)
                     print(f"  [!] Skipped ({slice_status}): {clip_id}", flush=True)
                     continue
 
@@ -523,6 +511,7 @@ def main() -> None:
 
                 entry = {
                     "clip_id": clip_id,
+                    "url": url,
                     "filename": filename,
                     "out_path": out_path,
                     "srt_filename": srt_filename,
@@ -553,17 +542,16 @@ def main() -> None:
                     else:
                         remove_file_safe(out_path)
                         remove_file_safe(srt_path)
-                        db.mark_clip(clip_id, creator_name, stream_name, views, "rejected", score)
+                        db.mark_clip(clip_id, creator_name, stream_name, views, "rejected", score, url=url)
                         print(f"  [-] REJECTED (score={score:.1f}): {reason}", flush=True)
 
             except Exception as exc:
                 remove_file_safe(out_path)
                 remove_file_safe(srt_path)
-                db.mark_clip(clip_id, creator_name, stream_name, views, "skipped_error")
+                db.mark_clip(clip_id, creator_name, stream_name, views, "skipped_error", url=url)
                 print(f"  [!] Skipping clip {clip_id}: {type(exc).__name__}", flush=True)
                 continue
 
-        # --- Pass 2: Fallback pool to reach min_clips_target (7) ---
         if approved_count < min_clips_target and fallback_pool:
             needed = min_clips_target - approved_count
             print(
@@ -585,6 +573,7 @@ def main() -> None:
                         fb_entry["views"],
                         "rejected",
                         fb_entry["score"],
+                        url=fb_entry["url"],
                     )
         else:
             for fb_entry in fallback_pool:
@@ -597,12 +586,14 @@ def main() -> None:
                     fb_entry["views"],
                     "rejected",
                     fb_entry["score"],
+                    url=fb_entry["url"],
                 )
 
         write_metadata_json(approved_metadata)
         elapsed = (time.monotonic() - start_monotonic) / 60.0
         print(
-            f"Done ({clipper_run_label}, {elapsed:.1f}m). Approved {approved_count} gaming stream clips.",
+            f"Done ({clipper_run_label}, {elapsed:.1f}m). Approved {approved_count} gaming stream clips. "
+            f"Total DB rows: {db.count_clips()}.",
             flush=True,
         )
     finally:
