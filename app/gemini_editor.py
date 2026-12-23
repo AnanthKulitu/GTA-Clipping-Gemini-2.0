@@ -1,4 +1,5 @@
 import os
+import time
 import cv2
 from google import genai
 from google.genai import types
@@ -57,6 +58,23 @@ def extract_sample_frames(video_path: str, num_frames: int = 6) -> list[bytes]:
         cap.release()
 
 
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    msg = f"{type(exc).__name__} {exc}".lower()
+    return any(
+        token in msg
+        for token in (
+            "503",
+            "unavailable",
+            "429",
+            "resource_exhausted",
+            "servererror",
+            "deadline",
+            "timeout",
+            "connection",
+        )
+    )
+
+
 def evaluate_clip_with_gemini(
     video_path: str,
     stream_name: str,
@@ -71,21 +89,22 @@ def evaluate_clip_with_gemini(
     sample_frames: int = 6,
     gaming_only: bool = True,
     require_known_game: bool = True,
-) -> tuple[bool, float, str, str]:
-    """Returns (keep, score, reason, detected_game)."""
+    max_retries: int = 3,
+) -> tuple[bool, float, str, str, bool]:
+    """Returns (keep, score, reason, detected_game, transient_error)."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return False, 0.0, "missing_gemini_api_key_strict_reject", game_name or "Unknown Game"
+        return False, 0.0, "missing_gemini_api_key_strict_reject", game_name or "Unknown Game", False
 
     frames = extract_sample_frames(video_path, num_frames=sample_frames)
     if not frames:
-        return False, 0.0, "unreadable_frames", game_name or "Unknown Game"
+        return False, 0.0, "unreadable_frames", game_name or "Unknown Game", False
 
     gaming_rule = (
         "STRICT GAMING-ONLY ENFORCEMENT:\n"
         "- Set is_gaming=true ONLY if active video game gameplay is clearly visible across the frames "
         "(e.g., GTA 6, GTA 5, GTA 4, Minecraft, Red Dead Redemption, VALORANT, Fortnite, Call of Duty, "
-        "World of Warcraft, Resident Evil, etc.).\n"
+        "World of Warcraft, Resident Evil, Marvel Rivals, etc.).\n"
         "- Any Just Chatting, IRL, webcam-only reaction/talking, music, sports, mobile/web browsing, "
         "loading screens, lobbies, menus, or non-gaming content MUST have is_gaming=false and keep=false.\n"
         "- Put the exact game title in detected_game. If it is not a clear video game, set detected_game='Non-Gaming'.\n"
@@ -113,56 +132,68 @@ def evaluate_clip_with_gemini(
         for frame_bytes in frames
     ]
 
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=model_name,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=ClipVerdict,
-                temperature=0.1,
-            ),
-        )
-        verdict = response.parsed
-        if isinstance(verdict, ClipVerdict):
-            score = float(verdict.confidence)
-            hook = float(verdict.hook_strength)
-            action = float(verdict.action_density)
-            raw_detected = (verdict.detected_game or "").strip()
-            resolved_game = (
-                game_name
-                or (raw_detected if raw_detected.lower() not in {"", "unknown", "none", "n/a"} else "")
-                or "Unknown Game"
-            )
+    client = genai.Client(api_key=api_key)
+    retries = max(1, int(max_retries))
 
-            gaming_ok = True
-            if gaming_only:
-                gaming_ok = bool(verdict.is_gaming) and (
-                    raw_detected.lower() not in {"non-gaming", "non gaming", "irl", "just chatting"}
+    for attempt in range(1, retries + 1):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=ClipVerdict,
+                    temperature=0.1,
+                ),
+            )
+            verdict = response.parsed
+            if isinstance(verdict, ClipVerdict):
+                score = float(verdict.confidence)
+                hook = float(verdict.hook_strength)
+                action = float(verdict.action_density)
+                raw_detected = (verdict.detected_game or "").strip()
+                resolved_game = (
+                    game_name
+                    or (raw_detected if raw_detected.lower() not in {"", "unknown", "none", "n/a"} else "")
+                    or "Unknown Game"
                 )
-                if require_known_game and resolved_game == "Unknown Game":
-                    gaming_ok = False
 
-            strong_standout = (
-                hook >= float(min_hook_strength) + 0.7
-                and action >= float(min_action_density) + 0.8
-            )
-            keep = (
-                gaming_ok
-                and score >= float(min_confidence)
-                and hook >= float(min_hook_strength)
-                and action >= float(min_action_density)
-                and (bool(verdict.keep) or strong_standout)
-            )
-            reason = (
-                f"game={resolved_game} | gaming={verdict.is_gaming} | {verdict.category} "
-                f"(conf={score:.1f}, hook={hook:.1f}, action={action:.1f}): {verdict.reason}"
-            ).strip(": ")
-            return keep, score, reason, resolved_game
+                gaming_ok = True
+                if gaming_only:
+                    gaming_ok = bool(verdict.is_gaming) and (
+                        raw_detected.lower() not in {"non-gaming", "non gaming", "irl", "just chatting"}
+                    )
+                    if require_known_game and resolved_game == "Unknown Game":
+                        gaming_ok = False
 
-        return False, 0.0, "gemini_unstructured_reject", game_name or "Unknown Game"
-    except Exception as exc:
-        err_msg = str(exc).replace("\n", " ")[:220]
-        print(f"  [!] Gemini {type(exc).__name__}: {err_msg}", flush=True)
-        return False, 0.0, f"gemini_error_reject ({type(exc).__name__})", game_name or "Unknown Game"
+                strong_standout = (
+                    hook >= float(min_hook_strength) + 0.7
+                    and action >= float(min_action_density) + 0.8
+                )
+                keep = (
+                    gaming_ok
+                    and score >= float(min_confidence)
+                    and hook >= float(min_hook_strength)
+                    and action >= float(min_action_density)
+                    and (bool(verdict.keep) or strong_standout)
+                )
+                reason = (
+                    f"game={resolved_game} | gaming={verdict.is_gaming} | {verdict.category} "
+                    f"(conf={score:.1f}, hook={hook:.1f}, action={action:.1f}): {verdict.reason}"
+                ).strip(": ")
+                return keep, score, reason, resolved_game, False
+
+            return False, 0.0, "gemini_unstructured_reject", game_name or "Unknown Game", False
+        except Exception as exc:
+            err_msg = str(exc).replace("\n", " ")[:220]
+            transient = _is_transient_gemini_error(exc)
+            print(
+                f"  [!] Gemini {type(exc).__name__} (attempt {attempt}/{retries}): {err_msg}",
+                flush=True,
+            )
+            if transient and attempt < retries:
+                time.sleep(1.5 * (2 ** (attempt - 1)))
+                continue
+            return False, 0.0, f"gemini_error_reject ({type(exc).__name__})", game_name or "Unknown Game", transient
+
+    return False, 0.0, "gemini_retry_exhausted", game_name or "Unknown Game", True
