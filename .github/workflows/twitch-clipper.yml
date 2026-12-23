@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: twitch-clipper
@@ -27,7 +28,7 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install FFmpeg and yt-dlp dependencies
+      - name: Install FFmpeg and dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
@@ -36,12 +37,14 @@ jobs:
 
       - name: Restore SQLite state and Whisper cache
         uses: actions/cache@v4
+        id: state-cache
         with:
           path: |
             data/state.sqlite3
             ~/.cache/huggingface
-          key: clipper-state-v2-${{ github.run_id }}
+          key: clipper-state-v3-${{ github.run_number }}
           restore-keys: |
+            clipper-state-v3-
             clipper-state-v2-
 
       - name: Run Twitch clipper (25-min budget)
@@ -64,4 +67,13 @@ jobs:
         with:
           name: twitch-clips-${{ github.run_number }}
           path: data/clips/
+          if-no-files-found: ignore
+
+      - name: Upload SQLite state backup artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-state-db-${{ github.run_number }}
+          path: data/state.sqlite3
+          retention-days: 14
           if-no-files-found: ignore
