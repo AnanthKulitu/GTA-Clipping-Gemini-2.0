@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import yaml
 
 from app.clip_finder import (
@@ -43,6 +44,14 @@ def get_run_metadata() -> tuple[str, int | None, str | None]:
 def sanitize(text: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (text or "").strip()).strip("_")
     return cleaned[:50] if cleaned else "clip"
+
+
+def remove_file_safe(path: str | None) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
 
 
 def get_media_info(filepath: str) -> tuple[bool, float]:
@@ -96,11 +105,12 @@ def slice_from_source_stream(
     max_seconds: int,
     source_window_seconds: int,
 ) -> tuple[bool, float, str]:
-    """Slices directly from the original stream (VOD) when available; falls back to the clip URL."""
+    """Slices directly from the original stream (VOD) when available; writes atomically."""
     vod_url = str(source_info.get("vod_url") or "").strip()
     offset = source_info.get("vod_offset_seconds")
 
     raw_path = f"{final_mp4_path}.raw.mp4"
+    tmp_out_path = f"{final_mp4_path}.tmp.mp4"
     try:
         if vod_url and offset is not None:
             start_sec = max(0.0, float(offset) - 5.0)
@@ -124,16 +134,12 @@ def slice_from_source_stream(
                 vod_url,
             ]
             dl_res = subprocess.run(
-                dl_cmd, capture_output=True, text=True, timeout=120, check=False
+                dl_cmd, capture_output=True, text=True, timeout=110, check=False
             )
             if dl_res.returncode == 0 and os.path.exists(raw_path):
                 source_label = "sliced_from_original_stream"
             else:
-                if os.path.exists(raw_path):
-                    try:
-                        os.remove(raw_path)
-                    except Exception:
-                        pass
+                remove_file_safe(raw_path)
                 dl_cmd = [
                     "yt-dlp",
                     "--no-playlist",
@@ -149,7 +155,7 @@ def slice_from_source_stream(
                     fallback_clip_url,
                 ]
                 dl_res = subprocess.run(
-                    dl_cmd, capture_output=True, text=True, timeout=90, check=False
+                    dl_cmd, capture_output=True, text=True, timeout=80, check=False
                 )
                 if dl_res.returncode != 0 or not os.path.exists(raw_path):
                     return False, 0.0, "download_failed"
@@ -170,7 +176,7 @@ def slice_from_source_stream(
                 fallback_clip_url,
             ]
             dl_res = subprocess.run(
-                dl_cmd, capture_output=True, text=True, timeout=90, check=False
+                dl_cmd, capture_output=True, text=True, timeout=80, check=False
             )
             if dl_res.returncode != 0 or not os.path.exists(raw_path):
                 return False, 0.0, "download_failed"
@@ -197,36 +203,37 @@ def slice_from_source_stream(
             audio_bitrate,
             "-movflags",
             "+faststart",
-            final_mp4_path,
+            tmp_out_path,
         ]
         ff_res = subprocess.run(
-            ff_cmd, capture_output=True, text=True, timeout=120, check=False
+            ff_cmd, capture_output=True, text=True, timeout=110, check=False
         )
         if ff_res.returncode != 0:
             return False, 0.0, "ffmpeg_encode_failed"
 
-        has_audio, duration = get_media_info(final_mp4_path)
+        has_audio, duration = get_media_info(tmp_out_path)
         if not has_audio or duration <= 0:
             return False, 0.0, "missing_audio_or_zero_duration"
 
+        os.replace(tmp_out_path, final_mp4_path)
         return True, duration, source_label
     except Exception as exc:
         return False, 0.0, f"slice_error_{type(exc).__name__}"
     finally:
-        if os.path.exists(raw_path):
-            try:
-                os.remove(raw_path)
-            except Exception:
-                pass
+        remove_file_safe(raw_path)
+        remove_file_safe(tmp_out_path)
 
 
 def write_metadata_json(records: list[dict]) -> None:
     os.makedirs(CLIPS_DIR, exist_ok=True)
-    with open(METADATA_PATH, "w", encoding="utf-8") as f:
+    tmp_meta = f"{METADATA_PATH}.tmp"
+    with open(tmp_meta, "w", encoding="utf-8") as f:
         json.dump(records, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_meta, METADATA_PATH)
 
 
 def main() -> None:
+    start_monotonic = time.monotonic()
     os.makedirs(CLIPS_DIR, exist_ok=True)
     clipper_run_label, run_number, run_id = get_run_metadata()
     print(f"Starting {clipper_run_label}...", flush=True)
@@ -258,19 +265,25 @@ def main() -> None:
     det_cfg = cfg.get("detector", {})
     sub_cfg = cfg.get("subtitles", {})
 
+    env_budget = os.getenv("MAX_RUN_MINUTES", "").strip()
+    budget_minutes = float(env_budget) if env_budget else float(disc.get("max_run_minutes", 25))
+    deadline = start_monotonic + max(120.0, budget_minutes * 60.0 - 60.0)
+
+    def time_left() -> bool:
+        return time.monotonic() < deadline
+
     clip_range = str(disc.get("clip_range", "last_day"))
-    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 12))
+    clips_per_streamer = int(disc.get("clips_checked_per_streamer", 8))
     min_clip_views = int(disc.get("min_clip_views", 300))
     min_clips_target = max(1, int(disc.get("min_clips_per_run", 7)))
     max_approved = max(min_clips_target, int(disc.get("max_approved_clips_per_run", 10)))
     max_clip_seconds = min(180, max(1, int(disc.get("max_clip_seconds", 120))))
     source_window_seconds = min(
-        max_clip_seconds, max(10, int(disc.get("source_window_seconds", 40)))
+        max_clip_seconds, max(10, int(disc.get("source_window_seconds", 35)))
     )
 
     db = StateDB(DB_PATH)
     approved_metadata: list[dict] = []
-    # Holds gaming-verified fallback candidates in case strict pass < min_clips_target
     fallback_pool: list[dict] = []
 
     try:
@@ -278,16 +291,19 @@ def main() -> None:
         seen_ids: set[str] = set()
 
         for item in build_direct_clip_candidates(direct_urls):
-            try:
-                cid = str(item.get("id", ""))
-                if cid and cid not in seen_ids and not db.is_clip_processed(cid):
-                    seen_ids.add(cid)
-                    candidates.append(item)
-            except Exception:
-                continue
+            cid = str(item.get("id", ""))
+            if cid and cid not in seen_ids and not db.is_clip_processed(cid):
+                seen_ids.add(cid)
+                candidates.append(item)
 
-        print(f"Scanning {len(streamers)} streamers (target min {min_clips_target} clips)...", flush=True)
+        print(
+            f"Scanning {len(streamers)} streamers (budget={budget_minutes:.0f}m, target min {min_clips_target} clips)...",
+            flush=True,
+        )
         for streamer in streamers:
+            if not time_left():
+                print("[*] Approaching 25-min budget during discovery; stopping scan.", flush=True)
+                break
             try:
                 clips = fetch_streamer_clips_no_key(
                     streamer=streamer,
@@ -326,6 +342,7 @@ def main() -> None:
         min_hook = float(det_cfg.get("min_hook_strength", 6.8))
         min_action = float(det_cfg.get("min_action_density", 6.2))
         sample_frames = int(det_cfg.get("sample_frames", 6))
+        max_retries = int(det_cfg.get("max_retries", 3))
 
         srt_enabled = bool(sub_cfg.get("enabled", True))
         whisper_model = str(sub_cfg.get("whisper_model", "base"))
@@ -350,7 +367,7 @@ def main() -> None:
                 return False
 
             created_srt = None
-            if srt_enabled:
+            if srt_enabled and time_left():
                 srt_ok = generate_srt_for_clip(
                     video_path=out_path,
                     srt_path=srt_path,
@@ -417,7 +434,9 @@ def main() -> None:
 
         # --- Pass 1: Strict quality-first selection ---
         for clip in candidates:
-            if approved_count >= max_approved:
+            if approved_count >= max_approved or not time_left():
+                if not time_left():
+                    print("[*] Reached 25-min safety cutoff; moving to fallback/metadata.", flush=True)
                 break
 
             clip_id = str(clip.get("id") or "")
@@ -452,10 +471,7 @@ def main() -> None:
                     db.mark_clip(
                         clip_id, creator_name, stream_name, views, "skipped_non_gaming_category"
                     )
-                    print(
-                        f"  [-] Skipped: non-gaming category '{game_name}'.",
-                        flush=True,
-                    )
+                    print(f"  [-] Skipped: non-gaming category '{game_name}'.", flush=True)
                     continue
 
                 base_name = (
@@ -477,15 +493,15 @@ def main() -> None:
                     source_window_seconds=source_window_seconds,
                 )
                 if not ok:
-                    if os.path.exists(out_path):
-                        os.remove(out_path)
+                    remove_file_safe(out_path)
                     db.mark_clip(clip_id, creator_name, stream_name, views, slice_status)
                     print(f"  [!] Skipped ({slice_status}): {clip_id}", flush=True)
                     continue
 
                 resolved_game = game_name or "Unknown Game"
+                transient_error = False
                 if gemini_enabled:
-                    keep, score, reason, resolved_game = evaluate_clip_with_gemini(
+                    keep, score, reason, resolved_game, transient_error = evaluate_clip_with_gemini(
                         video_path=out_path,
                         stream_name=stream_name,
                         creator_name=creator_name,
@@ -499,6 +515,7 @@ def main() -> None:
                         sample_frames=sample_frames,
                         gaming_only=gaming_only,
                         require_known_game=require_known_game,
+                        max_retries=max_retries,
                     )
                 else:
                     keep = (not gaming_only) or (resolved_game != "Unknown Game")
@@ -524,42 +541,29 @@ def main() -> None:
 
                 if keep:
                     finalize_approved_clip(entry, approval_tier="approved")
+                elif transient_error:
+                    remove_file_safe(out_path)
+                    remove_file_safe(srt_path)
+                    print(f"  [~] Transient Gemini error; leaving uncached for retry: {clip_id}", flush=True)
                 else:
                     is_gaming_verified = "gaming=True" in reason and resolved_game != "Unknown Game"
                     if is_gaming_verified and score >= 6.0:
                         fallback_pool.append(entry)
-                        print(
-                            f"  [~] Held in gaming fallback pool (score={score:.1f}): {reason}",
-                            flush=True,
-                        )
+                        print(f"  [~] Held in gaming fallback pool (score={score:.1f}): {reason}", flush=True)
                     else:
-                        for p in (out_path, srt_path):
-                            if os.path.exists(p):
-                                try:
-                                    os.remove(p)
-                                except Exception:
-                                    pass
-                        db.mark_clip(
-                            clip_id, creator_name, stream_name, views, "rejected", score
-                        )
+                        remove_file_safe(out_path)
+                        remove_file_safe(srt_path)
+                        db.mark_clip(clip_id, creator_name, stream_name, views, "rejected", score)
                         print(f"  [-] REJECTED (score={score:.1f}): {reason}", flush=True)
 
             except Exception as exc:
-                for p in (out_path, srt_path):
-                    if p and os.path.exists(p):
-                        try:
-                            os.remove(p)
-                        except Exception:
-                            pass
-                db.mark_clip(
-                    clip_id, creator_name, stream_name, views, "skipped_error"
-                )
-                print(
-                    f"  [!] Skipping clip {clip_id}: {type(exc).__name__}", flush=True
-                )
+                remove_file_safe(out_path)
+                remove_file_safe(srt_path)
+                db.mark_clip(clip_id, creator_name, stream_name, views, "skipped_error")
+                print(f"  [!] Skipping clip {clip_id}: {type(exc).__name__}", flush=True)
                 continue
 
-        # --- Pass 2: Fallback pool to reach min_clips_target (7) with best gaming clips ---
+        # --- Pass 2: Fallback pool to reach min_clips_target (7) ---
         if approved_count < min_clips_target and fallback_pool:
             needed = min_clips_target - approved_count
             print(
@@ -572,12 +576,8 @@ def main() -> None:
                 if approved_count < min_clips_target:
                     finalize_approved_clip(fb_entry, approval_tier="approved_fallback")
                 else:
-                    for p in (fb_entry["out_path"], fb_entry["srt_path"]):
-                        if os.path.exists(p):
-                            try:
-                                os.remove(p)
-                            except Exception:
-                                pass
+                    remove_file_safe(fb_entry["out_path"])
+                    remove_file_safe(fb_entry["srt_path"])
                     db.mark_clip(
                         fb_entry["clip_id"],
                         fb_entry["creator_name"],
@@ -588,12 +588,8 @@ def main() -> None:
                     )
         else:
             for fb_entry in fallback_pool:
-                for p in (fb_entry["out_path"], fb_entry["srt_path"]):
-                    if os.path.exists(p):
-                        try:
-                            os.remove(p)
-                        except Exception:
-                            pass
+                remove_file_safe(fb_entry["out_path"])
+                remove_file_safe(fb_entry["srt_path"])
                 db.mark_clip(
                     fb_entry["clip_id"],
                     fb_entry["creator_name"],
@@ -604,8 +600,9 @@ def main() -> None:
                 )
 
         write_metadata_json(approved_metadata)
+        elapsed = (time.monotonic() - start_monotonic) / 60.0
         print(
-            f"Done ({clipper_run_label}). Approved {approved_count} gaming stream clips + caption SRTs + clips_metadata.json.",
+            f"Done ({clipper_run_label}, {elapsed:.1f}m). Approved {approved_count} gaming stream clips.",
             flush=True,
         )
     finally:
