@@ -55,18 +55,42 @@ jobs:
         run: |
           python -m app.main
 
-      - name: Clean partial files before artifact upload
+      - name: Clean partial files and stage verified clips
         if: always()
         run: |
-          mkdir -p data/clips
+          mkdir -p data/clips dist_clips
           find data/clips -type f \( -name "*.tmp*" -o -name "*.raw*" -o -name "*.part*" \) -delete 2>/dev/null || true
+          rm -rf dist_clips/*
+          python - <<'PY'
+          import json, os, shutil
+          src_dir = "data/clips"
+          dst_dir = "dist_clips"
+          meta_path = os.path.join(src_dir, "clips_metadata.json")
+          if os.path.exists(meta_path):
+              shutil.copy2(meta_path, os.path.join(dst_dir, "clips_metadata.json"))
+              try:
+                  with open(meta_path, "r", encoding="utf-8") as f:
+                      records = json.load(f)
+              except Exception:
+                  records = []
+              if isinstance(records, list):
+                  for rec in records:
+                      if not isinstance(rec, dict):
+                          continue
+                      for key in ("clip_file", "subtitle_file"):
+                          name = rec.get(key)
+                          if name:
+                              src = os.path.realpath(os.path.join(src_dir, name))
+                              if os.path.isfile(src) and os.path.getsize(src) > 0:
+                                  shutil.copy2(src, os.path.join(dst_dir, os.path.basename(name)))
+          PY
 
       - name: Upload clips artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: twitch-clips-${{ github.run_number }}
-          path: data/clips/
+          path: dist_clips/
           if-no-files-found: ignore
 
       - name: Upload SQLite state backup artifact
